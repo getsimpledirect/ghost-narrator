@@ -253,7 +253,9 @@ async def generate(
             )
 
         created = False
-    elif private:
+    elif PRIVATE_NARRATION_RESUME_ENABLED:
+        # All submissions on this worker share the durable job ID namespace.
+        # A private admission can exist before its checkpoint is written.
         try:
             created = await job_store.create_if_not_exists(job_id, initial_data, durable=True)
         except RuntimeError as exc:
@@ -316,6 +318,7 @@ def _private_job_status(checkpoints: CheckpointRun, job: dict) -> dict:
     """Project the bound worker outcome over a possibly stale Redis record."""
     try:
         receipt = checkpoints.read_attempt()
+        job = {**job, '_private_attempt': receipt['attempt'] if receipt else 0}
         if receipt is not None and 'outcome' in receipt:
             outcome = receipt['outcome']
             if (
@@ -340,6 +343,8 @@ def _private_job_status(checkpoints: CheckpointRun, job: dict) -> dict:
                 or not checkpoints.worker_is_active()
             ):
                 return {**job, **_WORKER_STATE_UNKNOWN}
+        if job['status'] == 'queued' and receipt and not checkpoints.worker_is_active():
+            return {**job, **_WORKER_STATE_UNKNOWN}
         return job
     except (CheckpointConflict, OSError):
         return {**job, **_WORKER_STATE_UNKNOWN}
@@ -572,7 +577,7 @@ async def resume_job(
             OUTPUT_DIR, job_id, job['article_sha256'], job['text'], job['site_slug']
         )
         try:
-            previous = checkpoints.reconcile()
+            previous = checkpoints.reconcile(job['_private_attempt'])
         except (CheckpointConflict, NarrationStopped, OSError) as exc:
             raise HTTPException(409, str(exc)) from exc
         background_tasks.add_task(

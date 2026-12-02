@@ -44,7 +44,8 @@ async def fixture(tmp_path, monkeypatch):
     if not shutil.which('ffmpeg'):
         pytest.skip('ffmpeg required for real audio fixtures')
     sample = tmp_path / 'reference.wav'
-    subprocess.run(
+    await asyncio.to_thread(
+        subprocess.run,
         [
             'ffmpeg',
             '-v',
@@ -224,6 +225,35 @@ async def test_restart_reuses_two_verified_clips_and_generates_only_one(fixture)
 
 
 @pytest.mark.asyncio
+async def test_stale_resume_cannot_reopen_completed_attempt(fixture, monkeypatch):
+    fixture.behavior['fail_transcript'] = fixture.texts[1]
+    await fixture.run()
+    stale = await tts_api._read_current_job(JOB)
+    assert stale['status'] == 'blocked'
+    fixture.behavior.clear()
+    await fixture.run(retry_after=1)
+    assert (await tts_api.get_status(JOB)).status == 'completed'
+    expected_calls = fixture.calls.copy()
+
+    tasks = BackgroundTasks()
+    with monkeypatch.context() as patch:
+        patch.setattr(tts_api, '_read_current_job', AsyncMock(return_value=stale))
+        with pytest.raises(HTTPException) as rejected:
+            await tts_api.resume_job(tasks, JOB)
+    assert rejected.value.status_code == 409
+    assert 'Previous attempt changed' in rejected.value.detail
+    assert not tasks.tasks
+
+    # Even an already dispatched task with the current attempt number must
+    # reject a completed outcome inside the worker's own lock.
+    await fixture.run(retry_after=2)
+    assert fixture.calls == expected_calls
+    status = await tts_api.get_status(JOB)
+    assert status.status == 'completed'
+    assert json.loads((fixture.run_dir / 'attempt.json').read_text())['attempt'] == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     'invalid', ['corrupt_audio', 'wrong_article', 'wrong_voice', 'failed_transcript']
 )
@@ -317,7 +347,8 @@ async def test_redis_outage_during_timeout_write_keeps_job_held(
         server = None
 
         async def start_redis():
-            process = subprocess.Popen(
+            process = await asyncio.to_thread(
+                subprocess.Popen,
                 [
                     redis_server,
                     '--port',
@@ -344,7 +375,7 @@ async def test_redis_outage_during_timeout_write_keeps_job_held(
                 assert process.poll() is None
             except BaseException:
                 process.kill()
-                process.wait(timeout=5)
+                await asyncio.to_thread(process.wait, 5)
                 raise
             return process
 
@@ -424,6 +455,63 @@ async def test_redis_outage_during_timeout_write_keeps_job_held(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('persist_outcome', [True, False])
+async def test_queued_job_holds_after_worker_loses_redis(fixture, monkeypatch, persist_outcome):
+    redis_down = False
+    original_get = fixture.store.get
+    original_update = fixture.store.update
+
+    async def get(job):
+        if redis_down:
+            return None
+        return await original_get(job)
+
+    async def update(job, data):
+        nonlocal redis_down
+        if data.get('status') == 'processing':
+            redis_down = True
+        if not redis_down:
+            await original_update(job, data)
+
+    monkeypatch.setattr(fixture.store, 'get', get)
+    monkeypatch.setattr(fixture.store, 'update', update)
+    if not persist_outcome:
+
+        def fail_outcome(self, outcome):
+            raise OSError('The local outcome write failed')
+
+        monkeypatch.setattr(checkpoints.CheckpointRun, 'record_outcome', fail_outcome)
+
+    await fixture.run()
+    assert redis_down
+    redis_down = False
+    assert (await original_get(JOB))['status'] == 'queued'
+    assert not fixture.calls
+    status = await tts_api.get_status(JOB)
+    assert status.status == 'blocked'
+    assert 'Worker state is unknown' in status.error
+    assert status.verified_clips == 0
+    assert status.safe_to_resume is False
+
+    tasks = BackgroundTasks()
+    replay = await tts_api.generate(
+        tasks,
+        GenerateRequest(
+            text=SCRIPT,
+            job_id=JOB,
+            site_slug='founder-reality',
+            article_sha256=ARTICLE,
+            preserve_source_wording=True,
+        ),
+    )
+    assert replay.status == 'blocked'
+    with pytest.raises(HTTPException) as rejected:
+        await tts_api.resume_job(tasks, JOB)
+    assert rejected.value.status_code == 409
+    assert not tasks.tasks
+
+
+@pytest.mark.asyncio
 async def test_attempt_limit(fixture):
     fixture.behavior['fail_transcript'] = fixture.texts[1]
     await fixture.run()
@@ -496,6 +584,39 @@ async def test_private_admission_holds_without_redis_and_replays_same_request(fi
     assert conflict.value.status_code == 409
 
 
+@pytest.mark.asyncio
+async def test_legacy_submission_cannot_reclaim_private_job_id_during_redis_outage(fixture):
+    job_id = 'fixture-cross-mode'
+    fixture.store.use_redis = True
+    redis = AsyncMock()
+    redis.set.side_effect = [True, ConnectionError('Redis offline'), None]
+    fixture.store.redis_client = redis
+    request = GenerateRequest(text=SCRIPT, job_id=job_id, site_slug='founder-reality')
+    private = request.model_copy(
+        update={'preserve_source_wording': True, 'article_sha256': ARTICLE}
+    )
+    private_tasks = BackgroundTasks()
+    assert (await tts_api.generate(private_tasks, private)).status == 'queued'
+    durable = redis.set.await_args.args[1]
+    assert len(private_tasks.tasks) == 1
+    assert not checkpoints.CheckpointRun(
+        fixture.sample.parent, job_id, ARTICLE, SCRIPT, 'founder-reality'
+    ).attempt_file.exists()
+
+    legacy_tasks = BackgroundTasks()
+    with pytest.raises(HTTPException) as unavailable:
+        await tts_api.generate(legacy_tasks, request)
+    assert unavailable.value.status_code == 503
+    assert not legacy_tasks.tasks
+    assert job_id not in fixture.store.memory_store
+
+    redis.get.return_value = durable
+    with pytest.raises(HTTPException) as conflict:
+        await tts_api.generate(legacy_tasks, request)
+    assert conflict.value.status_code == 409
+    assert not legacy_tasks.tasks
+
+
 def test_worker_process_exit_releases_reconciliation_lock(tmp_path):
     run_dir = checkpoints.CheckpointRun(tmp_path, JOB, ARTICLE, SCRIPT, 'site')
     child_code = """
@@ -516,8 +637,8 @@ with CheckpointRun(Path(sys.argv[1]), *sys.argv[2:]).claim(None):
         try:
             assert worker.stdout.readline().strip() == 'claimed'
             with pytest.raises(checkpoints.CheckpointConflict, match='still owns'):
-                run_dir.reconcile()
+                run_dir.reconcile(1)
         finally:
             worker.kill()
             worker.wait(timeout=5)
-    assert run_dir.reconcile() == 1
+    assert run_dir.reconcile(1) == 1

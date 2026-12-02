@@ -28,6 +28,10 @@ class WorkerBusy(CheckpointConflict):
     """A worker owns the attempt lock."""
 
 
+class WorkerStateUnknown(CheckpointConflict):
+    """The worker lost authoritative job state and requires reconciliation."""
+
+
 class NarrationStopped(RuntimeError):
     """The application deadline or attempt budget was reached."""
 
@@ -150,14 +154,12 @@ class CheckpointRun:
             raise CheckpointConflict('Previous attempt does not match the exact narration request')
         return receipt
 
-    def previous_attempt(self) -> int:
-        receipt = self.read_attempt()
-        return receipt['attempt'] if receipt else 0
-
     def record_outcome(self, outcome: dict) -> None:
         receipt = self.read_attempt()
         if not receipt or receipt['attempt'] != self.attempt:
             raise CheckpointConflict('The worker no longer owns this attempt receipt')
+        if 'outcome' in receipt:
+            raise CheckpointConflict('The attempt already has a terminal outcome')
         _write_json(self.attempt_file, {**receipt, 'outcome': outcome})
 
     def worker_is_active(self) -> bool:
@@ -192,21 +194,31 @@ class CheckpointRun:
             else:
                 lock.close()
 
-    def reconcile(self) -> int:
+    def _check_retry(self, expected_attempt: int) -> int:
+        receipt = self.read_attempt()
+        previous = receipt['attempt'] if receipt else 0
+        if previous != expected_attempt:
+            raise CheckpointConflict('Previous attempt changed. Inspect status before retrying.')
+        if receipt and 'outcome' in receipt:
+            outcome = receipt['outcome']
+            if (
+                not isinstance(outcome, dict)
+                or outcome.get('status') not in ('blocked', 'stopped')
+                or outcome.get('_worker_state_unknown')
+            ):
+                raise CheckpointConflict('Previous attempt does not allow a retry')
+        if previous >= MAX_PRIVATE_ATTEMPTS:
+            raise NarrationStopped('Narration attempt limit reached')
+        return previous
+
+    def reconcile(self, expected_attempt: int) -> int:
         with self.worker_lock(create=False):
-            previous = self.previous_attempt()
-            if previous >= MAX_PRIVATE_ATTEMPTS:
-                raise NarrationStopped('Narration attempt limit reached')
-            return previous
+            return self._check_retry(expected_attempt)
 
     @contextmanager
     def claim(self, retry_after: int | None):
         with self.worker_lock():
-            previous = self.previous_attempt()
-            if previous != (retry_after or 0) or (previous and retry_after is None):
-                raise CheckpointConflict('Previous attempt changed; inspect status before retrying')
-            if previous >= MAX_PRIVATE_ATTEMPTS:
-                raise NarrationStopped('Narration attempt limit reached')
+            previous = self._check_retry(retry_after or 0)
             self.attempt = previous + 1
             _write_json(self.attempt_file, {'request': self.request, 'attempt': self.attempt})
             if previous:

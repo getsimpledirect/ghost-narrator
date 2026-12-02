@@ -173,7 +173,9 @@ The caller must supply narration-ready plain text. The flag bypasses summarizati
 
 Checkpointing is off by default. On an approved single private worker, it requires
 `PRIVATE_NARRATION_RESUME_ENABLED=true`, durable Redis, a persistent local output
-volume, and the existing API authentication. Submit one exact script to
+volume, and the existing API authentication. This worker holds new submissions
+when Redis admission is unavailable, including submissions without checkpoints,
+so both modes share one job ID authority. Submit one exact script to
 `POST /tts/generate` with an explicit `job_id`, `article_sha256`, and
 `preserve_source_wording: true`. Use the default voice and omit `storage_path`.
 The article digest binds the job to the caller's selected revision. The caller
@@ -182,7 +184,8 @@ checks article approval and current source freshness.
 Use `GET /tts/status/{job_id}` for progress. The worker saves each terminal
 outcome in the attempt receipt before updating Redis. An exact status read can
 recover that outcome after Redis returns. If the worker state cannot be verified,
-the status shows a blocked job with `safe_to_resume: false`. An application
+the status shows a blocked job with `safe_to_resume: false`, including a claimed
+job abandoned before its processing state reached Redis. An application
 timeout after the first accepted clip would return these fields:
 
 ```json
@@ -198,8 +201,9 @@ timeout after the first accepted clip would return these fields:
 The verified count records accepted clips before the stop. Retry with the existing
 `POST /tts/resume/{job_id}` only after reconciling the previous attempt. A timed-out
 executor can still be running, so the active worker retains its lock until process
-exit. An explicit resume after restart checks the lock and the original request
-before reusing any clip. The worker allows three attempts per job, including the
+exit. An explicit resume after restart checks the observed attempt and its
+eligibility under the lock before reusing any clip. A completed attempt cannot
+be reopened. The worker allows three attempts per job, including the
 initial attempt. It checks the application deadline before starting each segment.
 An independent worker shutdown deadline is required for real runs.
 

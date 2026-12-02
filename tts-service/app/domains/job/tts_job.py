@@ -73,6 +73,7 @@ from app.domains.job.checkpoints import (
     CheckpointRun,
     MAX_PRIVATE_ATTEMPTS,
     NarrationStopped,
+    WorkerStateUnknown,
     sha256_file,
     sha256_text,
 )
@@ -173,6 +174,10 @@ async def run_tts_job(
             if checkpoints:
                 checkpoints.remaining()
             job = await job_store.get(job_id)
+            if checkpoints and not job:
+                raise WorkerStateUnknown(
+                    'Worker state is unknown. Redis job state could not be verified.'
+                )
             if not job or job.get('status') == 'deleted':
                 raise JobDeletedError(f'Job {job_id} was deleted')
             if job.get('status') == 'paused':
@@ -246,6 +251,7 @@ async def run_tts_job(
                 'verified_clips': verified_clips,
                 'completed_at': time.time(),
                 'duration_seconds': time.time() - start_time,
+                '_worker_state_unknown': isinstance(exc, WorkerStateUnknown),
             },
         )
 
