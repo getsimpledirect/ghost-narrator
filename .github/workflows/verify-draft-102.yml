@@ -1,0 +1,89 @@
+name: Verify Ghost Narrator draft 102 at 0f0f094
+
+on:
+  push:
+    branches: [codex/verify-102-0f0f094]
+    paths: [.github/workflows/verify-draft-102.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  fixtures:
+    name: Linux fixture tests at exact draft head
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      REVIEWED_SHA: 0f0f09421f5740ef108fc1c350154b79a1534bd4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.REVIEWED_SHA }}
+          persist-credentials: false
+      - name: Verify checkout
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$REVIEWED_SHA"
+          git diff --exit-code
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare fixture dependencies
+        working-directory: tts-service
+        run: |
+          if ! command -v redis-server || ! command -v ffmpeg; then
+            sudo apt-get update -q
+            sudo apt-get install -y --no-install-recommends redis-server ffmpeg
+          fi
+          redis-server --version
+          ffmpeg -version | sed -n '1p'
+          python --version
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu \
+            torch==2.7.1 torchvision==0.22.1 torchaudio==2.7.1
+          python -m pip install -r requirements.txt
+      - name: Run CPU fixture suite
+        working-directory: tts-service
+        env:
+          HARDWARE_TIER: cpu_only
+          REDIS_URL: ''
+          VOICE_SAMPLE_PATH: /dev/null
+          STORAGE_BACKEND: local
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          HF_DATASETS_OFFLINE: '1'
+          CUDA_VISIBLE_DEVICES: ''
+        run: |
+          export OUTPUT_DIR="$RUNNER_TEMP/ghost-narrator-fixtures"
+          python -m pytest -q tests --tb=short --junitxml="$RUNNER_TEMP/ghost-narrator-tests.xml"
+      - name: Verify all retry and Redis regression cases ran
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          report = Path(os.environ["RUNNER_TEMP"]) / "ghost-narrator-tests.xml"
+          tests = list(ElementTree.parse(report).iter("testcase"))
+          results = {
+              case.attrib["name"]: not any(case.find(tag) is not None for tag in ("skipped", "failure", "error"))
+              for case in tests
+          }
+          required = {
+              "test_redis_outage_during_timeout_write_keeps_job_held[True]",
+              "test_redis_outage_during_timeout_write_keeps_job_held[False]",
+              "test_stale_resume_cannot_reopen_completed_attempt",
+              "test_legacy_submission_cannot_reclaim_private_job_id_during_redis_outage",
+              "test_queued_job_holds_after_worker_loses_redis[True]",
+              "test_queued_job_holds_after_worker_loses_redis[False]",
+              "test_lost_admission_acknowledgment_reports_unknown_without_scheduling",
+              "test_expired_local_attempt_overrides_queued_redis_with_worker_lock_held",
+          }
+          failed = [name for name in sorted(required) if not results.get(name)]
+          assert not failed, failed
+          passed = sum(not any(case.find(tag) is not None for tag in ("skipped", "failure", "error")) for case in tests)
+          summary = f"Exact checkout `{os.environ['REVIEWED_SHA']}`: {passed}/{len(tests)} tests passed. All eight required retry and Redis regression cases passed."
+          print(summary)
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as result:
+              result.write(summary + "\n")
+          PY
+          test "$(git rev-parse HEAD)" = "$REVIEWED_SHA"
