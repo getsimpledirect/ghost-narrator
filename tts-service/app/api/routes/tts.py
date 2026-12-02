@@ -279,6 +279,7 @@ async def generate(
             raise HTTPException(409, 'Job ID is bound to a different narration request')
         if private:
             existing_job = await asyncio.to_thread(_private_job_status, checkpoints, existing_job)
+            existing_job = await _verify_private_completion(job_id, existing_job)
         existing_status = existing_job.get('status', 'unknown') if existing_job else 'unknown'
         return GenerateResponse(job_id=job_id, status=existing_status)
 
@@ -382,6 +383,15 @@ def _private_preview_file(job_id: str, job: dict) -> Path:
     return preview
 
 
+async def _verify_private_completion(job_id: str, job: dict) -> dict:
+    if job.get('article_sha256') and job['status'] == 'completed':
+        try:
+            await asyncio.to_thread(_private_preview_file, job_id, job)
+        except (OSError, ValueError) as exc:
+            return {**job, 'status': 'blocked', 'error': str(exc), 'artifact_sha256': None}
+    return job
+
+
 @router.get(
     '/status/{job_id}',
     response_model=StatusResponse,
@@ -416,11 +426,7 @@ async def get_status(
             detail=f"Job '{job_id}' not found",
         )
 
-    if job_data.get('article_sha256') and job_data['status'] == 'completed':
-        try:
-            await asyncio.to_thread(_private_preview_file, job_id, job_data)
-        except (OSError, ValueError) as exc:
-            job_data = {**job_data, 'status': 'blocked', 'error': str(exc), 'artifact_sha256': None}
+    job_data = await _verify_private_completion(job_id, job_data)
     return StatusResponse(job_id=job_id, **job_data)
 
 

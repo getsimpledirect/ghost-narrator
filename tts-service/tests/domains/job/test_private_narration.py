@@ -11,7 +11,9 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -176,9 +178,9 @@ async def fixture(tmp_path, monkeypatch):
                 texts=[clean_text_for_tts(segment) for segment in SEGMENTS],
             )
     finally:
-        for lock in checkpoints._uncertain_locks:
-            lock.close()
-        checkpoints._uncertain_locks.clear()
+        for directory in list(checkpoints._worker_locks):
+            if directory.is_relative_to(tmp_path):
+                checkpoints._worker_locks.pop(directory).close()
         assert not unexpected_calls
 
 
@@ -217,11 +219,83 @@ async def test_restart_reuses_two_verified_clips_and_generates_only_one(fixture)
     assert checkpoints.decode_audio(mp3, 'mp3', 5) > 1.5
     assert not ready.get('gcs_uri')
     assert (await tts_api.get_status(JOB)).status == 'completed'
-    mp3.write_bytes(b'changed after completion')
-    assert (await tts_api.get_status(JOB)).status == 'blocked'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('unavailable', ['missing', 'corrupt'])
+async def test_private_replay_blocks_when_completed_preview_is_unavailable(fixture, unavailable):
+    await fixture.run()
+    ready = await fixture.store.get(JOB)
+    assert ready['status'] == 'completed'
+    request = GenerateRequest(
+        text=SCRIPT,
+        job_id=JOB,
+        site_slug='founder-reality',
+        article_sha256=ARTICLE,
+        preserve_source_wording=True,
+    )
+    tasks = BackgroundTasks()
+    replay = await tts_api.generate(tasks, request)
+    assert (replay.job_id, replay.status) == (JOB, 'completed')
+
+    mp3 = Path(ready['local_path'])
+    if unavailable == 'missing':
+        mp3.unlink()
+    else:
+        mp3.write_bytes(b'changed after completion')
+    status = await tts_api.get_status(JOB)
+    assert status.status == 'blocked'
+    assert status.artifact_sha256 is None
+    assert status.safe_to_resume is False
+    replay = await tts_api.generate(tasks, request)
+    assert (replay.job_id, replay.status) == (JOB, 'blocked')
+    assert not tasks.tasks
     with pytest.raises(HTTPException) as exc:
         await tts_api.download(JOB)
-    assert exc.value.status_code == 409
+    assert exc.value.status_code == (410 if unavailable == 'missing' else 409)
+
+
+@pytest.mark.asyncio
+async def test_status_poll_cannot_drop_queued_retry(fixture, monkeypatch):
+    fixture.behavior['fail_transcript'] = fixture.texts[1]
+    await fixture.run()
+    fixture.behavior.clear()
+    fixture.calls.clear()
+    tasks = BackgroundTasks()
+    assert (await tts_api.resume_job(tasks, JOB)).status == 'queued'
+
+    poll_observed = Event()
+    release_poll = Event()
+    worker_lock = checkpoints.CheckpointRun.worker_lock
+
+    @contextmanager
+    def hold_any_poll_lock(self, create=True):
+        with worker_lock(self, create=create) as lock:
+            if not create:
+                poll_observed.set()
+                assert release_poll.wait(10)
+            yield lock
+
+    async def poll_status():
+        try:
+            return await tts_api.get_status(JOB)
+        finally:
+            poll_observed.set()
+
+    monkeypatch.setattr(checkpoints.CheckpointRun, 'worker_lock', hold_any_poll_lock)
+    poll = asyncio.create_task(poll_status())
+    try:
+        assert await asyncio.to_thread(poll_observed.wait, 5)
+        await tasks()
+    finally:
+        release_poll.set()
+        await poll
+
+    status = await tts_api.get_status(JOB)
+    assert status.status == 'completed'
+    assert status.reused_clips == 1
+    assert status.generated_clips == 2
+    assert fixture.calls == fixture.texts[1:]
 
 
 @pytest.mark.asyncio

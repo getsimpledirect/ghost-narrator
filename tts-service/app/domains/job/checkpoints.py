@@ -11,13 +11,15 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from typing import BinaryIO
 
 MAX_PRIVATE_ATTEMPTS = 3
 VERIFICATION = 'strict-transcript-and-decode-v1'
 
-# A cancelled coroutine may leave an executor thread using the GPU. Retain
-# its lock until the worker exits; do not let another request reuse its files.
-_uncertain_locks = []
+# Status observes claims in this process without competing for the file lock.
+# Keep an uncertain claim's lock open until the process exits, since a cancelled
+# coroutine may leave an executor thread using the GPU.
+_worker_locks: dict[Path, BinaryIO] = {}
 
 
 class CheckpointConflict(RuntimeError):
@@ -172,11 +174,7 @@ class CheckpointRun:
         _write_json(self.attempt_file, {**receipt, 'outcome': outcome})
 
     def worker_is_active(self) -> bool:
-        try:
-            with self.worker_lock(create=False):
-                return False
-        except WorkerBusy:
-            return True
+        return self.directory in _worker_locks
 
     @contextmanager
     def worker_lock(self, create: bool = True):
@@ -196,11 +194,9 @@ class CheckpointRun:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise WorkerBusy('Previous worker still owns the narration attempt') from exc
-            yield
+            yield lock
         finally:
-            if self.uncertain:
-                _uncertain_locks.append(lock)
-            else:
+            if _worker_locks.get(self.directory) is not lock:
                 lock.close()
 
     def _check_retry(self, expected_attempt: int) -> int:
@@ -226,14 +222,19 @@ class CheckpointRun:
 
     @contextmanager
     def claim(self, retry_after: int | None):
-        with self.worker_lock():
-            previous = self._check_retry(retry_after or 0)
-            self.attempt = previous + 1
-            _write_json(self.attempt_file, {'request': self.request, 'attempt': self.attempt})
-            if previous:
-                shutil.rmtree(self.directory / f'work-{previous}', ignore_errors=True)
-            self.work = self.directory / f'work-{self.attempt}'
-            yield
+        with self.worker_lock() as lock:
+            _worker_locks[self.directory] = lock
+            try:
+                previous = self._check_retry(retry_after or 0)
+                self.attempt = previous + 1
+                _write_json(self.attempt_file, {'request': self.request, 'attempt': self.attempt})
+                if previous:
+                    shutil.rmtree(self.directory / f'work-{previous}', ignore_errors=True)
+                self.work = self.directory / f'work-{self.attempt}'
+                yield
+            finally:
+                if not self.uncertain:
+                    del _worker_locks[self.directory]
 
     def pin_profile(self, profile: dict) -> None:
         self.profile = sha256_text(json.dumps(profile, sort_keys=True, allow_nan=False))
