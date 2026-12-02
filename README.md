@@ -169,6 +169,47 @@ The caller must supply narration-ready plain text. The flag bypasses summarizati
 }
 ```
 
+### Resumable private jobs
+
+Checkpointing is off by default. On an approved single private worker, it requires
+`PRIVATE_NARRATION_RESUME_ENABLED=true`, durable Redis, a persistent local output
+volume, and the existing API authentication. Submit one exact script to
+`POST /tts/generate` with an explicit `job_id`, `article_sha256`, and
+`preserve_source_wording: true`. Use the default voice and omit `storage_path`.
+The article digest binds the job to the caller's selected revision. The caller
+checks article approval and current source freshness.
+
+Use `GET /tts/status/{job_id}` for progress. An application timeout after the
+first accepted clip would return these fields:
+
+```json
+{
+  "job_id": "fixture-article",
+  "status": "stopped",
+  "verified_clips": 1,
+  "error": "Application runtime limit reached; reconcile after worker restart",
+  "safe_to_resume": false
+}
+```
+
+The verified count records accepted clips before the stop. Retry with the existing
+`POST /tts/resume/{job_id}` only after reconciling the previous attempt. A timed-out
+executor can still be running, so the active worker retains its lock until process
+exit. An explicit resume after restart checks the lock and the original request
+before reusing any clip. The worker allows three attempts per job, including the
+initial attempt. It checks the application deadline before starting each segment.
+An independent worker shutdown deadline is required for real runs.
+
+The runner stores verified WAVs and their receipts under the private output volume.
+Recovery checks article, script, profile, segment and audio digests before reuse.
+On `completed`, authenticated `GET /tts/download/{job_id}` serves the local MP3.
+The status includes its checksum and the reused and generated clip counts. The
+worker verifies a full decode and checks duration against the assembly before
+completion. A missing or changed MP3 is held on read. This mode skips cloud
+storage and callbacks. Preserve checkpoint files for reconciliation and remove
+them only through the existing stopped-worker cleanup. Roll back by disabling
+the flag and keeping the checkpoints and job receipts together.
+
 ### Bounded cloud trial
 
 For a paid preview, keep the blast radius smaller than the article:

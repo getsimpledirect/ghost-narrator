@@ -28,6 +28,7 @@ Endpoints for text-to-speech generation, job status, and audio download.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
@@ -51,8 +52,17 @@ from app.config import (
     MAX_JOB_ID_LENGTH,
     MAX_TEXT_LENGTH,
     OUTPUT_DIR,
+    PRIVATE_NARRATION_RESUME_ENABLED,
+    STORAGE_BACKEND,
     VALID_JOB_ID_PATTERN,
     VOICE_SAMPLE_PATH,
+)
+from app.domains.job.checkpoints import (
+    CheckpointConflict,
+    CheckpointRun,
+    NarrationStopped,
+    sha256_file,
+    sha256_text,
 )
 from app.models.schemas import (
     GenerateRequest,
@@ -185,6 +195,21 @@ async def generate(
 
     # Sanitize and validate job ID
     job_id = _sanitize_job_id(request.job_id)
+    site = request.site_slug or 'site'
+    private = request.article_sha256 is not None
+    if private:
+        if not PRIVATE_NARRATION_RESUME_ENABLED or STORAGE_BACKEND != 'local':
+            raise HTTPException(409, 'Resumable narration requires an enabled private local worker')
+        if (
+            not request.job_id
+            or not request.preserve_source_wording
+            or request.storage_path
+            or request.voice_profile != 'default'
+        ):
+            raise HTTPException(
+                422,
+                'Provide a job ID and exact source-preserving text with the default voice and no storage path',
+            )
 
     # Atomically check for existing job and create initial record.
     # `text`, `gcs_object_path`, and `site_slug` are persisted so the orphan
@@ -204,16 +229,48 @@ async def generate(
         # Durable inputs for the orphan reaper (resume after restart).
         'text': request.text,
         'gcs_object_path': gcs_object_path,
-        'site_slug': request.site_slug or 'site',
+        'site_slug': site,
         'preserve_source_wording': request.preserve_source_wording,
         'resume_count': 0,
     }
+    if private:
+        initial_data.update(
+            article_sha256=request.article_sha256,
+            script_sha256=sha256_text(request.text),
+            verified_clips=0,
+            safe_to_resume=False,
+        )
+    checkpoints = CheckpointRun(
+        OUTPUT_DIR, job_id, request.article_sha256 or '', request.text, site
+    )
+    if checkpoints.attempt_file.exists():
+        existing_job = await job_store.get(job_id)
+        if not existing_job:
+            raise HTTPException(
+                409, 'Worker checkpoints exist without the job record; reconcile locally'
+            )
 
-    created = await job_store.create_if_not_exists(job_id, initial_data)
+    if private:
+        try:
+            created = await job_store.create_if_not_exists(job_id, initial_data, durable=True)
+        except RuntimeError as exc:
+            raise HTTPException(
+                503, 'Job admission unavailable or uncertain; reconcile before retrying'
+            ) from exc
+    else:
+        created = await job_store.create_if_not_exists(job_id, initial_data)
 
     if not created:
         # Job already exists — return its current status (no race possible)
         existing_job = await job_store.get(job_id)
+        if (private or (existing_job and existing_job.get('article_sha256'))) and (
+            existing_job is None
+            or any(
+                existing_job.get(key) != initial_data.get(key)
+                for key in ('article_sha256', 'text', 'site_slug', 'preserve_source_wording')
+            )
+        ):
+            raise HTTPException(409, 'Job ID is bound to a different narration request')
         existing_status = existing_job.get('status', 'unknown') if existing_job else 'unknown'
         return GenerateResponse(job_id=job_id, status=existing_status)
 
@@ -231,13 +288,31 @@ async def generate(
         job_id,
         request.text,
         gcs_object_path,
-        request.site_slug or 'site',
+        site,
         request.preserve_source_wording,
+        **({'article_sha256': request.article_sha256} if private else {}),
     )
 
     logger.info(f'TTS job queued: {job_id}')
 
     return GenerateResponse(job_id=job_id, status='queued')
+
+
+def _private_preview_file(job_id: str, job: dict) -> Path:
+    checkpoints = CheckpointRun(
+        OUTPUT_DIR, job_id, job['article_sha256'], job['text'], job['site_slug']
+    )
+    preview = checkpoints.directory / 'preview.mp3'
+    if not job.get('local_path') or Path(job['local_path']) != preview or not preview.is_file():
+        raise FileNotFoundError('Private preview is missing')
+    if (
+        preview.resolve()
+        != OUTPUT_DIR.resolve() / '.private-narration' / checkpoints.directory.name / 'preview.mp3'
+    ):
+        raise ValueError('Private preview path does not match its job')
+    if sha256_file(preview) != job.get('artifact_sha256'):
+        raise ValueError('Private preview failed its checksum check')
+    return preview
 
 
 @router.get(
@@ -275,6 +350,11 @@ async def get_status(
             detail=f"Job '{job_id}' not found",
         )
 
+    if job_data.get('article_sha256') and job_data['status'] == 'completed':
+        try:
+            await asyncio.to_thread(_private_preview_file, job_id, job_data)
+        except (OSError, ValueError) as exc:
+            job_data = {**job_data, 'status': 'blocked', 'error': str(exc), 'artifact_sha256': None}
     return StatusResponse(job_id=job_id, **job_data)
 
 
@@ -321,6 +401,13 @@ async def download(
             detail='Audio file path not recorded',
         )
 
+    if job.get('article_sha256'):
+        try:
+            await asyncio.to_thread(_private_preview_file, job_id, job)
+        except OSError as exc:
+            raise HTTPException(410, 'Private preview is unavailable') from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
     file_path = Path(local_path).resolve()
     if not str(file_path).startswith(str(OUTPUT_DIR.resolve())):
         raise HTTPException(
@@ -409,6 +496,7 @@ async def pause_job(
     },
 )
 async def resume_job(
+    background_tasks: BackgroundTasks,
     job_id: str = FastApiPath(..., pattern=r'^[a-zA-Z0-9_-]+$', max_length=200),
 ) -> StatusResponse:
     """Resume a TTS job."""
@@ -417,6 +505,30 @@ async def resume_job(
 
     if not job:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+
+    if job.get('article_sha256') and job['status'] in ('blocked', 'stopped'):
+        if not PRIVATE_NARRATION_RESUME_ENABLED or STORAGE_BACKEND != 'local':
+            raise HTTPException(409, 'Resumable narration requires an enabled private local worker')
+        checkpoints = CheckpointRun(
+            OUTPUT_DIR, job_id, job['article_sha256'], job['text'], job['site_slug']
+        )
+        try:
+            previous = checkpoints.reconcile()
+        except (CheckpointConflict, NarrationStopped, OSError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        background_tasks.add_task(
+            run_tts_job,
+            job_id,
+            job['text'],
+            job['gcs_object_path'],
+            job['site_slug'],
+            True,
+            article_sha256=job['article_sha256'],
+            retry_after=previous,
+        )
+        return StatusResponse(
+            job_id=job_id, **{**job, 'status': 'queued', 'error': None, 'safe_to_resume': False}
+        )
 
     if job['status'] != 'paused':
         raise HTTPException(status_code=409, detail=f"Job is '{job['status']}', not 'paused'")
@@ -452,6 +564,10 @@ async def delete_job(
 
     if not job:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+    if job.get('article_sha256'):
+        raise HTTPException(
+            409, 'Private narration requires stopped-worker cleanup of its checkpoint files'
+        )
 
     # 1. Update status to 'deleted' to signal the background worker to stop
     await job_store.update(job_id, {'status': 'deleted'})

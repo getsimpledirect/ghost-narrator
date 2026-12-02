@@ -32,6 +32,7 @@ and notifications.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import shutil
@@ -56,6 +57,8 @@ from app.config import (
     MAX_JOB_DURATION_SECONDS,
     MP3_BITRATE,
     OUTPUT_DIR,
+    SELECTED_TTS_MODEL,
+    VOICE_SAMPLE_REF_TEXT,
 )
 from app.domains.narration.factory import get_narration_strategy
 from app.core.hardware import ENGINE_CONFIG, get_studio_segment_words
@@ -65,6 +68,14 @@ from app.domains.synthesis.quality_check import (
     _check_segment_consistency,
 )
 from app.domains.job.store import get_job_store
+from app.domains.job.checkpoints import (
+    CheckpointConflict,
+    CheckpointRun,
+    MAX_PRIVATE_ATTEMPTS,
+    NarrationStopped,
+    sha256_file,
+    sha256_text,
+)
 from app.domains.job.notification import notify_job_completed, notify_job_failed
 from app.domains.storage import get_storage_backend
 from app.domains.tts_config.store import get_effective_config
@@ -119,6 +130,8 @@ async def run_tts_job(
     gcs_object_path: str,
     site_slug: str = 'site',
     preserve_source_wording: bool = False,
+    *,
+    checkpoints: CheckpointRun | None = None,
 ) -> None:
     """
     Execute the complete TTS pipeline with parallel processing and optimizations.
@@ -144,17 +157,21 @@ async def run_tts_job(
     """
     start_time = time.time()
     loop = asyncio.get_running_loop()
-    job_dir = OUTPUT_DIR / job_id
-    raw_wav = str(OUTPUT_DIR / f'{job_id}_raw.wav')
-    final_mp3 = str(OUTPUT_DIR / f'{job_id}.mp3')
+    job_dir = checkpoints.work if checkpoints else OUTPUT_DIR / job_id
+    raw_wav = str(job_dir / 'raw.wav' if checkpoints else OUTPUT_DIR / f'{job_id}_raw.wav')
+    final_mp3 = str(job_dir / 'preview.mp3' if checkpoints else OUTPUT_DIR / f'{job_id}.mp3')
     job_store = get_job_store()
     executor = get_executor()
+    verified_clips = reused_clips = generated_clips = 0
+    engine = None
 
     async def _check_status() -> None:
         """Check if job is deleted or paused."""
         paused_iterations = 0
         max_paused_iterations = 1800  # 30 minutes max pause
         while True:
+            if checkpoints:
+                checkpoints.remaining()
             job = await job_store.get(job_id)
             if not job or job.get('status') == 'deleted':
                 raise JobDeletedError(f'Job {job_id} was deleted')
@@ -167,12 +184,71 @@ async def run_tts_job(
             paused_iterations = 0  # Reset counter when job is no longer paused
             return
 
+    async def _verified_clip(index, text, path, synthesize):
+        nonlocal verified_clips, reused_clips, generated_clips
+        await _check_status()
+        if await asyncio.to_thread(
+            checkpoints.restore_clip, index, text, Path(path), checkpoints.remaining()
+        ):
+            reused_clips += 1
+        else:
+            await _check_status()
+            path = await synthesize()
+            [path] = await _quality_check_and_resynthesize(
+                [path],
+                [text],
+                job_id,
+                engine,
+                loop,
+                executor,
+                generation_kwargs,
+                reference_f0=_reference_f0,
+                require_wer_pass=True,
+            )
+            await asyncio.to_thread(
+                checkpoints.save_clip, index, text, Path(path), checkpoints.remaining()
+            )
+            generated_clips += 1
+        verified_clips += 1
+        await job_store.update(job_id, {'verified_clips': verified_clips})
+        return path
+
+    async def _private_failure(exc):
+        if isinstance(exc, asyncio.TimeoutError):
+            checkpoints.uncertain = True
+            if engine is not None:
+                engine.cancel_job(job_id)
+            exc = NarrationStopped(
+                'Application runtime limit reached; reconcile after worker restart'
+            )
+        exhausted = checkpoints.attempt >= MAX_PRIVATE_ATTEMPTS
+        stopped = isinstance(exc, NarrationStopped) or exhausted
+        reason = str(exc)[:400]
+        if exhausted and not isinstance(exc, NarrationStopped):
+            reason = f'Narration attempt limit reached: {reason}'
+        await job_store.update(
+            job_id,
+            {
+                'status': 'stopped' if stopped else 'blocked',
+                'error': reason,
+                'safe_to_resume': not checkpoints.uncertain
+                and not exhausted
+                and not isinstance(exc, CheckpointConflict),
+                'verified_clips': verified_clips,
+                'completed_at': time.time(),
+                'duration_seconds': time.time() - start_time,
+            },
+        )
+
     # Track temp files for cleanup
     normalized_temp_files: list[str] = []
 
     # Validate executor is initialized
     if executor is None:
         logger.error(f'[{job_id}] Thread pool executor not initialized')
+        if checkpoints:
+            await _private_failure(RuntimeError('Worker executor unavailable'))
+            return
         await job_store.update(
             job_id,
             {
@@ -189,6 +265,9 @@ async def run_tts_job(
         job_dir.mkdir(parents=True, exist_ok=True)
     except Exception as exc:
         logger.error(f'[{job_id}] Failed to create job directory: {exc}')
+        if checkpoints:
+            await _private_failure(exc)
+            return
         await job_store.update(
             job_id,
             {
@@ -205,7 +284,10 @@ async def run_tts_job(
     try:
         # Mark as queued — will transition to 'processing' once GPU slot is acquired.
         # This keeps the status honest while the job waits behind other jobs.
-        await job_store.update(job_id, {'status': 'queued'})
+        queued = {'status': 'queued'}
+        if checkpoints:
+            queued.update(error=None, safe_to_resume=False, verified_clips=0, completed_at=None)
+        await job_store.update(job_id, queued)
 
         # Wait for TTS engine to be ready (event-driven, no polling)
         from app.core.tts_engine import get_tts_engine, get_engine_ready_event
@@ -239,6 +321,11 @@ async def run_tts_job(
         if voice_errors:
             error_msg = '; '.join(voice_errors)
             logger.error('[%s] Reference voice validation failed: %s', job_id, error_msg)
+            if checkpoints:
+                await _private_failure(
+                    CheckpointConflict('Worker reference voice failed validation')
+                )
+                return
             await job_store.update(
                 job_id,
                 {
@@ -259,9 +346,7 @@ async def run_tts_job(
         # Fix seed per job — same job_id always produces the same audio on retry.
         # The seed is popped from gen_kw inside the engine before forwarding to the
         # model, so it never reaches generate_voice_clone as an unexpected kwarg.
-        import hashlib as _hashlib
-
-        _job_seed = int(_hashlib.sha256(job_id.encode()).hexdigest()[:8], 16) % (2**31)
+        _job_seed = int(hashlib.sha256(job_id.encode()).hexdigest()[:8], 16) % (2**31)
         generation_kwargs = {**generation_kwargs, 'seed': _job_seed}
 
         # Acquire GPU slot — serializes narration + synthesis + mastering.
@@ -271,6 +356,23 @@ async def run_tts_job(
         logger.info(f'[{job_id}] Waiting for GPU slot...')
         async with get_gpu_semaphore():
             logger.info(f'[{job_id}] GPU slot acquired')
+            if checkpoints:
+                checkpoints.deadline = time.monotonic() + MAX_JOB_DURATION_SECONDS
+                voice_digest = sha256_file(Path(VOICE_SAMPLE_PATH))
+                if voice_digest != getattr(engine, 'voice_reference_sha256', None):
+                    raise CheckpointConflict('Restart the worker with its pinned reference voice')
+                checkpoints.pin_profile(
+                    {
+                        'model': SELECTED_TTS_MODEL,
+                        'device': DEVICE,
+                        'precision': ENGINE_CONFIG.tts_precision,
+                        'segment_words': get_studio_segment_words(),
+                        'best_of_n': ENGINE_CONFIG.best_of_n,
+                        'generation': generation_kwargs,
+                        'voice': voice_digest,
+                        'reference_text': sha256_text(VOICE_SAMPLE_REF_TEXT),
+                    }
+                )
 
             # Transition from 'queued' to 'processing' now that we hold the GPU slot.
             # started_at reflects when GPU work actually began, not queue entry time.
@@ -282,10 +384,8 @@ async def run_tts_job(
                 },
             )
 
-            # Hard wall-clock limit — if the job hangs (stuck synthesis, OOM recovery,
-            # CUDA driver issue), the semaphore would be held forever without this.
-            # asyncio.timeout cancels the current task after MAX_JOB_DURATION_SECONDS,
-            # which unblocks any awaiting run_in_executor call and releases the semaphore.
+            # Cancelling this task can leave an executor thread working. Private
+            # retries hold until that worker has been reconciled.
             try:
                 async with asyncio.timeout(MAX_JOB_DURATION_SECONDS):
                     # ─── PHASE 1: NARRATION ──────────────────────────────────────────
@@ -377,15 +477,24 @@ async def run_tts_job(
                             from app.utils.text import clean_text_for_tts
 
                             single_shot_wav = str(job_dir / 'single_shot.wav')
-                            chunk_wav_paths = [
-                                await synthesize_with_pauses(
+
+                            async def synthesize_single():
+                                return await synthesize_with_pauses(
                                     text=full_narrated_text,
                                     output_path=single_shot_wav,
                                     job_id=job_id,
                                     generation_kwargs=generation_kwargs,
                                 )
-                            ]
+
                             all_chunks = [clean_text_for_tts(full_narrated_text)]
+                            if checkpoints:
+                                chunk_wav_paths = [
+                                    await _verified_clip(
+                                        0, all_chunks[0], single_shot_wav, synthesize_single
+                                    )
+                                ]
+                            else:
+                                chunk_wav_paths = [await synthesize_single()]
                             logger.info(f'[{job_id}] Single-shot synthesis complete')
                         else:
                             # Long content: split at paragraph boundaries into short
@@ -431,6 +540,7 @@ async def run_tts_job(
 
                             segment_wavs: list[str] = []
                             segment_texts: list[str] = []
+                            segment_indexes: list[int] = []
                             n_variants = ENGINE_CONFIG.best_of_n
 
                             for seg_idx, segment_text in enumerate(sentence_segments):
@@ -439,6 +549,10 @@ async def run_tts_job(
                                 await _check_status()
                                 clean_seg = clean_text_for_tts(segment_text)
                                 if not clean_seg.strip():
+                                    if checkpoints:
+                                        raise RuntimeError(
+                                            'Source-preserving segment lost all text during preparation'
+                                        )
                                     continue
                                 segment_wav = str(job_dir / f'segment_{seg_idx:04d}.wav')
 
@@ -446,17 +560,27 @@ async def run_tts_job(
                                 # on F0 drift + WER + drops + flatness, keep the best. On
                                 # CPU tier n_variants=1, so this degrades cleanly to a
                                 # single synth + score.
-                                segment_path, _seg_score = await synthesize_best_of_n_async(
-                                    text=clean_seg,
-                                    output_path=segment_wav,
-                                    n_variants=n_variants,
-                                    reference_f0=_reference_f0,
-                                    job_id=job_id,
-                                    generation_kwargs=generation_kwargs,
-                                    voice_path=None,
-                                )
+                                async def synthesize_segment(text=clean_seg, path=segment_wav):
+                                    path, _score = await synthesize_best_of_n_async(
+                                        text=text,
+                                        output_path=path,
+                                        n_variants=n_variants,
+                                        reference_f0=_reference_f0,
+                                        job_id=job_id,
+                                        generation_kwargs=generation_kwargs,
+                                        voice_path=None,
+                                    )
+                                    return path
+
+                                if checkpoints:
+                                    segment_path = await _verified_clip(
+                                        seg_idx, clean_seg, segment_wav, synthesize_segment
+                                    )
+                                else:
+                                    segment_path = await synthesize_segment()
                                 segment_wavs.append(segment_path)
                                 segment_texts.append(clean_seg)
+                                segment_indexes.append(seg_idx)
                                 logger.info(
                                     f'[{job_id}] Segment {seg_idx + 1}'
                                     f'/{len(sentence_segments)} complete'
@@ -472,17 +596,18 @@ async def run_tts_job(
                                 f'[{job_id}] Quality check on {len(segment_wavs)} segments...'
                             )
                             try:
-                                segment_wavs = await _quality_check_and_resynthesize(
-                                    segment_wavs,
-                                    segment_texts,
-                                    job_id,
-                                    engine,
-                                    loop,
-                                    executor,
-                                    generation_kwargs,
-                                    reference_f0=_reference_f0,
-                                    require_wer_pass=preserve_source_wording,
-                                )
+                                if not checkpoints:
+                                    segment_wavs = await _quality_check_and_resynthesize(
+                                        segment_wavs,
+                                        segment_texts,
+                                        job_id,
+                                        engine,
+                                        loop,
+                                        executor,
+                                        generation_kwargs,
+                                        reference_f0=_reference_f0,
+                                        require_wer_pass=preserve_source_wording,
+                                    )
                             except ChunkExhaustedError as exc:
                                 raise RuntimeError(
                                     f'Audio quality gate: chunk {exc.chunk_idx} failed all synthesis strategies. '
@@ -492,6 +617,11 @@ async def run_tts_job(
                             # Loudness consistency: re-synthesize any segment whose
                             # loudness deviates > 3 dB from the median across segments.
                             await _check_status()
+                            before_consistency = (
+                                [sha256_file(Path(path)) for path in segment_wavs]
+                                if checkpoints
+                                else []
+                            )
                             logger.info(
                                 f'[{job_id}] Loudness consistency check across {len(segment_wavs)} segments...'
                             )
@@ -512,6 +642,23 @@ async def run_tts_job(
                                     f'Audio quality gate: chunk {exc.chunk_idx} failed all synthesis strategies. '
                                     'Job aborted to prevent shipping broken audio.'
                                 ) from exc
+
+                            if checkpoints:
+                                for index, clip_text, path, previous_sha in zip(
+                                    segment_indexes,
+                                    segment_texts,
+                                    segment_wavs,
+                                    before_consistency,
+                                    strict=True,
+                                ):
+                                    if sha256_file(Path(path)) != previous_sha:
+                                        await asyncio.to_thread(
+                                            checkpoints.save_clip,
+                                            index,
+                                            clip_text,
+                                            Path(path),
+                                            checkpoints.remaining(),
+                                        )
 
                             if len(segment_wavs) > 1:
                                 # Use the pause-based concat (NOT overlap-based).
@@ -541,7 +688,7 @@ async def run_tts_job(
 
                     # Quality check for the single-shot path.
                     # Segment path already ran quality check before merging above.
-                    if total_words <= seg_words:
+                    if not checkpoints and total_words <= seg_words:
                         await _check_status()
                         logger.info(
                             f'[{job_id}] Quality check on {len(chunk_wav_paths)} audio file(s)...'
@@ -631,6 +778,12 @@ async def run_tts_job(
                     logger.info(f'[{job_id}] Final MP3 created ({mp3_size:.2f} MB)')
 
             except asyncio.TimeoutError:
+                if checkpoints:
+                    checkpoints.uncertain = True
+                    engine.cancel_job(job_id)
+                    raise NarrationStopped(
+                        'Application runtime limit reached; reconcile after worker restart'
+                    ) from None
                 raise RuntimeError(
                     f'[{job_id}] Job exceeded maximum duration of {MAX_JOB_DURATION_SECONDS}s — '
                     f'GPU slot released; check logs for stuck synthesis or LLM calls'
@@ -643,11 +796,14 @@ async def run_tts_job(
         # validate_audio_quality already runs; we now fail the job if the output
         # exceeds safe thresholds rather than shipping broken audio silently.
         try:
-            quality = await loop.run_in_executor(
-                executor,
-                validate_audio_quality,
-                final_mp3,
-            )
+            async with asyncio.timeout(checkpoints.remaining() if checkpoints else None):
+                quality = await loop.run_in_executor(
+                    executor,
+                    validate_audio_quality,
+                    final_mp3,
+                )
+            if checkpoints and not quality:
+                raise RuntimeError('Final audio quality check unavailable')
             if quality:
                 logger.info(f'[{job_id}] Quality metrics: {quality}')
                 _tp = quality.get('true_peak_dbfs')
@@ -677,7 +833,35 @@ async def run_tts_job(
         except RuntimeError:
             raise  # propagate quality gate failures
         except Exception as exc:
+            if checkpoints:
+                raise
             logger.warning(f'[{job_id}] Quality check failed (non-fatal): {exc}')
+
+        if checkpoints:
+            await _check_status()
+            if sha256_file(Path(VOICE_SAMPLE_PATH)) != voice_digest:
+                raise CheckpointConflict('Reference voice changed during narration')
+            async with asyncio.timeout(checkpoints.remaining()):
+                preview, checksum = await asyncio.to_thread(
+                    checkpoints.finish, Path(final_mp3), Path(raw_wav)
+                )
+            await job_store.update(
+                job_id,
+                {
+                    'status': 'completed',
+                    'error': None,
+                    'safe_to_resume': False,
+                    'local_path': str(preview),
+                    'artifact_sha256': checksum,
+                    'verified_clips': verified_clips,
+                    'reused_clips': reused_clips,
+                    'generated_clips': generated_clips,
+                    'completed_at': time.time(),
+                    'duration_seconds': time.time() - start_time,
+                },
+            )
+            cleanup_chunk_files(job_dir, job_id)
+            return
 
         # Step 7: Upload to storage backend
         await _check_status()
@@ -746,6 +930,9 @@ async def run_tts_job(
         logger.error(
             f'[{job_id}] ✗ Job failed due to specific domain error after {duration:.1f}s: {exc}'
         )
+        if checkpoints:
+            await _private_failure(exc)
+            return
 
         _cleanup_failed_job(job_dir, final_mp3, job_id)
         _cleanup_temp_files(normalized_temp_files, job_id)
@@ -777,6 +964,11 @@ async def run_tts_job(
             f'[{job_id}] ✗ Job failed after {duration:.1f}s: {exc}',
             exc_info=not isinstance(exc, JobDeletedError),
         )
+
+        if checkpoints:
+            if not isinstance(exc, JobDeletedError):
+                await _private_failure(exc)
+            return
 
         # Handle explicit deletion
         if isinstance(exc, JobDeletedError):
