@@ -179,8 +179,11 @@ volume, and the existing API authentication. Submit one exact script to
 The article digest binds the job to the caller's selected revision. The caller
 checks article approval and current source freshness.
 
-Use `GET /tts/status/{job_id}` for progress. An application timeout after the
-first accepted clip would return these fields:
+Use `GET /tts/status/{job_id}` for progress. The worker saves each terminal
+outcome in the attempt receipt before updating Redis. An exact status read can
+recover that outcome after Redis returns. If the worker state cannot be verified,
+the status shows a blocked job with `safe_to_resume: false`. An application
+timeout after the first accepted clip would return these fields:
 
 ```json
 {

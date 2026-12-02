@@ -49,6 +49,7 @@ from fastapi.responses import FileResponse
 from app.api.dependencies import require_api_key
 from app.config import (
     GCS_AUDIO_PREFIX,
+    MAX_JOB_DURATION_SECONDS,
     MAX_JOB_ID_LENGTH,
     MAX_TEXT_LENGTH,
     OUTPUT_DIR,
@@ -243,6 +244,7 @@ async def generate(
     checkpoints = CheckpointRun(
         OUTPUT_DIR, job_id, request.article_sha256 or '', request.text, site
     )
+    existing_job = None
     if checkpoints.attempt_file.exists():
         existing_job = await job_store.get(job_id)
         if not existing_job:
@@ -250,7 +252,8 @@ async def generate(
                 409, 'Worker checkpoints exist without the job record; reconcile locally'
             )
 
-    if private:
+        created = False
+    elif private:
         try:
             created = await job_store.create_if_not_exists(job_id, initial_data, durable=True)
         except RuntimeError as exc:
@@ -262,7 +265,7 @@ async def generate(
 
     if not created:
         # Job already exists — return its current status (no race possible)
-        existing_job = await job_store.get(job_id)
+        existing_job = existing_job or await job_store.get(job_id)
         if (private or (existing_job and existing_job.get('article_sha256'))) and (
             existing_job is None
             or any(
@@ -271,6 +274,8 @@ async def generate(
             )
         ):
             raise HTTPException(409, 'Job ID is bound to a different narration request')
+        if private:
+            existing_job = await asyncio.to_thread(_private_job_status, checkpoints, existing_job)
         existing_status = existing_job.get('status', 'unknown') if existing_job else 'unknown'
         return GenerateResponse(job_id=job_id, status=existing_status)
 
@@ -296,6 +301,60 @@ async def generate(
     logger.info(f'TTS job queued: {job_id}')
 
     return GenerateResponse(job_id=job_id, status='queued')
+
+
+_WORKER_STATE_UNKNOWN = {
+    'status': 'blocked',
+    'error': 'Worker state is unknown. Reconcile the previous attempt before retrying.',
+    'safe_to_resume': False,
+    'artifact_sha256': None,
+    '_worker_state_unknown': True,
+}
+
+
+def _private_job_status(checkpoints: CheckpointRun, job: dict) -> dict:
+    """Project the bound worker outcome over a possibly stale Redis record."""
+    try:
+        receipt = checkpoints.read_attempt()
+        if receipt is not None and 'outcome' in receipt:
+            outcome = receipt['outcome']
+            if (
+                not isinstance(outcome, dict)
+                or outcome.get('status') not in ('blocked', 'stopped', 'completed')
+                or type(outcome.get('safe_to_resume')) is not bool
+                or type(outcome.get('verified_clips')) is not int
+            ):
+                raise CheckpointConflict('Invalid private attempt outcome')
+            status = {**job, **outcome}
+            if status['safe_to_resume'] and checkpoints.worker_is_active():
+                status['safe_to_resume'] = False
+            return status
+        if job['status'] == 'completed':
+            return {**job, **_WORKER_STATE_UNKNOWN}
+        if job['status'] in ('processing', 'paused'):
+            started_at = job.get('started_at')
+            if (
+                not receipt
+                or not isinstance(started_at, (int, float))
+                or time.time() >= started_at + MAX_JOB_DURATION_SECONDS
+                or not checkpoints.worker_is_active()
+            ):
+                return {**job, **_WORKER_STATE_UNKNOWN}
+        return job
+    except (CheckpointConflict, OSError):
+        return {**job, **_WORKER_STATE_UNKNOWN}
+
+
+async def _read_current_job(job_id: str) -> dict | None:
+    job = await get_job_store().get(job_id)
+    if job and job.get('article_sha256'):
+        checkpoints = CheckpointRun(
+            OUTPUT_DIR, job_id, job['article_sha256'], job['text'], job['site_slug']
+        )
+        return await asyncio.to_thread(_private_job_status, checkpoints, job)
+    if not job and CheckpointRun(OUTPUT_DIR, job_id, '', '', '').attempt_file.exists():
+        return _WORKER_STATE_UNKNOWN.copy()
+    return job
 
 
 def _private_preview_file(job_id: str, job: dict) -> Path:
@@ -341,8 +400,7 @@ async def get_status(
     job_id: str = FastApiPath(..., pattern=r'^[a-zA-Z0-9_-]{1,200}$'),
 ) -> StatusResponse:
     """Get the status of a TTS job."""
-    job_store = get_job_store()
-    job_data = await job_store.get(job_id)
+    job_data = await _read_current_job(job_id)
 
     if not job_data:
         raise HTTPException(
@@ -379,8 +437,7 @@ async def download(
     job_id: str = FastApiPath(..., pattern=r'^[a-zA-Z0-9_-]+$', max_length=200),
 ) -> FileResponse:
     """Download the generated MP3 audio file."""
-    job_store = get_job_store()
-    job = await job_store.get(job_id)
+    job = await _read_current_job(job_id)
 
     if not job:
         raise HTTPException(
@@ -464,12 +521,12 @@ async def pause_job(
 ) -> StatusResponse:
     """Pause a TTS job."""
     job_store = get_job_store()
-    job = await job_store.get(job_id)
+    job = await _read_current_job(job_id)
 
     if not job:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
 
-    if job['status'] in ('completed', 'failed'):
+    if job['status'] in ('completed', 'failed', 'blocked', 'stopped'):
         raise HTTPException(
             status_code=409,
             detail=f"Cannot pause job in '{job['status']}' state",
@@ -478,7 +535,7 @@ async def pause_job(
     await job_store.update(job_id, {'status': 'paused'})
     logger.info(f'TTS job paused: {job_id}')
 
-    updated_job = await job_store.get(job_id)
+    updated_job = await _read_current_job(job_id)
     return StatusResponse(job_id=job_id, **updated_job)
 
 
@@ -501,10 +558,12 @@ async def resume_job(
 ) -> StatusResponse:
     """Resume a TTS job."""
     job_store = get_job_store()
-    job = await job_store.get(job_id)
+    job = await _read_current_job(job_id)
 
     if not job:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+    if job.get('_worker_state_unknown'):
+        raise HTTPException(409, job['error'])
 
     if job.get('article_sha256') and job['status'] in ('blocked', 'stopped'):
         if not PRIVATE_NARRATION_RESUME_ENABLED or STORAGE_BACKEND != 'local':
@@ -536,7 +595,7 @@ async def resume_job(
     await job_store.update(job_id, {'status': 'processing'})
     logger.info(f'TTS job resumed: {job_id}')
 
-    updated_job = await job_store.get(job_id)
+    updated_job = await _read_current_job(job_id)
     return StatusResponse(job_id=job_id, **updated_job)
 
 

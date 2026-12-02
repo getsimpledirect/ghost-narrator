@@ -24,6 +24,10 @@ class CheckpointConflict(RuntimeError):
     """The previous attempt must be reconciled before running again."""
 
 
+class WorkerBusy(CheckpointConflict):
+    """A worker owns the attempt lock."""
+
+
 class NarrationStopped(RuntimeError):
     """The application deadline or attempt budget was reached."""
 
@@ -130,11 +134,11 @@ class CheckpointRun:
             raise NarrationStopped('Application runtime limit reached')
         return remaining
 
-    def previous_attempt(self) -> int:
+    def read_attempt(self) -> dict | None:
         try:
             receipt = json.loads(self.attempt_file.read_text())
         except FileNotFoundError:
-            return 0
+            return None
         except (OSError, ValueError) as exc:
             raise CheckpointConflict('Previous attempt receipt is unreadable') from exc
         if (
@@ -144,7 +148,24 @@ class CheckpointRun:
             or not 1 <= receipt['attempt'] <= MAX_PRIVATE_ATTEMPTS
         ):
             raise CheckpointConflict('Previous attempt does not match the exact narration request')
-        return receipt['attempt']
+        return receipt
+
+    def previous_attempt(self) -> int:
+        receipt = self.read_attempt()
+        return receipt['attempt'] if receipt else 0
+
+    def record_outcome(self, outcome: dict) -> None:
+        receipt = self.read_attempt()
+        if not receipt or receipt['attempt'] != self.attempt:
+            raise CheckpointConflict('The worker no longer owns this attempt receipt')
+        _write_json(self.attempt_file, {**receipt, 'outcome': outcome})
+
+    def worker_is_active(self) -> bool:
+        try:
+            with self.worker_lock(create=False):
+                return False
+        except WorkerBusy:
+            return True
 
     @contextmanager
     def worker_lock(self, create: bool = True):
@@ -163,9 +184,7 @@ class CheckpointRun:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
-                raise CheckpointConflict(
-                    'Previous worker still owns the narration attempt'
-                ) from exc
+                raise WorkerBusy('Previous worker still owns the narration attempt') from exc
             yield
         finally:
             if self.uncertain:

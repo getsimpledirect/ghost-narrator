@@ -213,6 +213,16 @@ async def run_tts_job(
         await job_store.update(job_id, {'verified_clips': verified_clips})
         return path
 
+    async def _record_private_outcome(outcome: dict):
+        # Redis is the admission record, but its status update may be lost.
+        # Commit the outcome under the same attempt lock as the clip receipts.
+        try:
+            checkpoints.record_outcome(outcome)
+        except (OSError, CheckpointConflict):
+            logger.exception('[%s] Could not persist the private attempt outcome', job_id)
+            return
+        await job_store.update(job_id, outcome)
+
     async def _private_failure(exc):
         if isinstance(exc, asyncio.TimeoutError):
             checkpoints.uncertain = True
@@ -226,8 +236,7 @@ async def run_tts_job(
         reason = str(exc)[:400]
         if exhausted and not isinstance(exc, NarrationStopped):
             reason = f'Narration attempt limit reached: {reason}'
-        await job_store.update(
-            job_id,
+        await _record_private_outcome(
             {
                 'status': 'stopped' if stopped else 'blocked',
                 'error': reason,
@@ -845,8 +854,7 @@ async def run_tts_job(
                 preview, checksum = await asyncio.to_thread(
                     checkpoints.finish, Path(final_mp3), Path(raw_wav)
                 )
-            await job_store.update(
-                job_id,
+            await _record_private_outcome(
                 {
                     'status': 'completed',
                     'error': None,

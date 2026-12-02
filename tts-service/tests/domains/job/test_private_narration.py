@@ -9,6 +9,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -58,13 +59,24 @@ async def fixture(tmp_path, monkeypatch):
     )
 
     unexpected_calls = []
+    redis_sockets = set()
+    connect = socket.socket.connect
+    connect_ex = socket.socket.connect_ex
 
     def forbid(*args, **kwargs):
         unexpected_calls.append((args, kwargs))
         raise AssertionError('External connection, publication, or LLM action')
 
-    monkeypatch.setattr(socket.socket, 'connect', forbid)
-    monkeypatch.setattr(socket.socket, 'connect_ex', forbid)
+    def permit_local_redis(method):
+        def guarded(sock, address):
+            if sock.family == socket.AF_UNIX and address in redis_sockets:
+                return method(sock, address)
+            return forbid(address)
+
+        return guarded
+
+    monkeypatch.setattr(socket.socket, 'connect', permit_local_redis(connect))
+    monkeypatch.setattr(socket.socket, 'connect_ex', permit_local_redis(connect_ex))
     monkeypatch.setattr(tts_job, 'get_storage_backend', forbid)
     monkeypatch.setattr(tts_job, 'notify_job_completed', forbid)
     monkeypatch.setattr(tts_job, 'notify_job_failed', forbid)
@@ -156,6 +168,7 @@ async def fixture(tmp_path, monkeypatch):
                 behavior=behavior,
                 sample=sample,
                 engine=engine,
+                redis_sockets=redis_sockets,
                 run_dir=checkpoints.CheckpointRun(
                     tmp_path, JOB, ARTICLE, SCRIPT, 'founder-reality'
                 ).directory,
@@ -176,6 +189,11 @@ async def test_restart_reuses_two_verified_clips_and_generates_only_one(fixture)
     fixture.behavior[fixture.texts[2]] = interrupt
     with pytest.raises(WorkerInterrupted):
         await fixture.run()
+    assert (await fixture.store.get(JOB))['status'] == 'processing'
+    orphaned = await tts_api.get_status(JOB)
+    assert orphaned.status == 'blocked'
+    assert 'Worker state is unknown' in orphaned.error
+    assert orphaned.safe_to_resume is False
     assert await reap_orphaned_jobs(fixture.store) == {'held_private': 1}
     interrupted = await fixture.store.get(JOB)
     assert interrupted['status'] == 'blocked'
@@ -264,6 +282,145 @@ async def test_timeout_keeps_verified_clip_and_holds_uncertain_worker(fixture, m
     fixture.behavior.clear()
     await fixture.run(retry_after=1)
     assert fixture.calls == fixture.texts[:2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('persist_outcome', [True, False])
+async def test_redis_outage_during_timeout_write_keeps_job_held(
+    fixture, monkeypatch, persist_outcome
+):
+    redis_server = shutil.which('redis-server')
+    if not redis_server:
+        pytest.skip('redis-server required for process-level outage test')
+
+    if not persist_outcome:
+
+        def fail_outcome(self, outcome):
+            raise OSError('Synthetic failure persisting the local outcome')
+
+        monkeypatch.setattr(checkpoints.CheckpointRun, 'record_outcome', fail_outcome)
+
+    segment_started = asyncio.Event()
+
+    async def hang():
+        segment_started.set()
+        await asyncio.Future()
+
+    fixture.behavior[fixture.texts[1]] = hang
+    monkeypatch.setattr(tts_job, 'MAX_JOB_DURATION_SECONDS', 2)
+    monkeypatch.setattr(tts_api, 'MAX_JOB_DURATION_SECONDS', 2)
+
+    with tempfile.TemporaryDirectory(prefix='gnr-', dir='/tmp') as directory:
+        redis_socket = Path(directory) / 'r.sock'
+        fixture.redis_sockets.add(str(redis_socket))
+        worker = None
+        server = None
+
+        async def start_redis():
+            process = subprocess.Popen(
+                [
+                    redis_server,
+                    '--port',
+                    '0',
+                    '--unixsocket',
+                    str(redis_socket),
+                    '--unixsocketperm',
+                    '700',
+                    '--dir',
+                    directory,
+                    '--save',
+                    '',
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+            async def wait_for_socket():
+                while not redis_socket.exists() and process.poll() is None:
+                    await asyncio.sleep(0.01)
+
+            try:
+                await asyncio.wait_for(wait_for_socket(), 5)
+                assert process.poll() is None
+            except BaseException:
+                process.kill()
+                process.wait(timeout=5)
+                raise
+            return process
+
+        async def stop_redis(process):
+            process.terminate()
+            await asyncio.to_thread(process.wait, 5)
+            redis_socket.unlink(missing_ok=True)
+
+        try:
+            initial = await fixture.store.get(JOB)
+            server = await start_redis()
+            await fixture.store.initialize(f'unix://{redis_socket}')
+            assert fixture.store.use_redis
+            fixture.store.memory_store.clear()
+            assert await fixture.store.create_if_not_exists(JOB, initial, durable=True)
+            mirrored_statuses = []
+            redis_eval = fixture.store.redis_client.eval
+
+            async def track_status_write(*args):
+                mirrored_statuses.append(json.loads(args[-2]).get('status'))
+                return await redis_eval(*args)
+
+            monkeypatch.setattr(fixture.store.redis_client, 'eval', track_status_write)
+            worker = asyncio.create_task(fixture.run())
+            await asyncio.wait_for(segment_started.wait(), 5)
+            assert (await fixture.store.get(JOB))['status'] == 'processing'
+            await fixture.store.redis_client.save()
+            await stop_redis(server)
+            server = None
+            await asyncio.wait_for(worker, 5)
+            assert await fixture.store.get(JOB) is None
+            assert ('stopped' in mirrored_statuses) == persist_outcome
+            offline = await tts_api.get_status(JOB)
+            assert offline.status == 'blocked'
+            assert offline.safe_to_resume is False
+            # Reopen the same persisted Redis image. Its terminal write was lost.
+            server = await start_redis()
+            assert (await fixture.store.get(JOB))['status'] == 'processing'
+            status = await tts_api.get_status(JOB)
+            assert status.safe_to_resume is False
+            assert status.verified_clips == 1
+            if persist_outcome:
+                assert status.status == 'stopped'
+                assert (
+                    status.error
+                    == 'Application runtime limit reached; reconcile after worker restart'
+                )
+            else:
+                assert status.status == 'blocked'
+                assert 'Worker state is unknown' in status.error
+
+            tasks = BackgroundTasks()
+            replay = await tts_api.generate(
+                tasks,
+                GenerateRequest(
+                    text=SCRIPT,
+                    job_id=JOB,
+                    site_slug='founder-reality',
+                    article_sha256=ARTICLE,
+                    preserve_source_wording=True,
+                ),
+            )
+            assert replay.status == status.status
+            with pytest.raises(HTTPException) as conflict:
+                await tts_api.resume_job(tasks, JOB)
+            assert conflict.value.status_code == 409
+            assert not tasks.tasks
+            assert fixture.calls == fixture.texts[:2]
+        finally:
+            if worker and not worker.done():
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+            if fixture.store.redis_client:
+                await fixture.store.redis_client.aclose()
+            if server:
+                await stop_redis(server)
 
 
 @pytest.mark.asyncio
