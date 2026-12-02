@@ -67,6 +67,9 @@ LLM_MODEL_NAME: Final[str] = (
 
 # Storage backend
 STORAGE_BACKEND: Final[str] = os.environ.get('STORAGE_BACKEND', 'local').lower()
+PRIVATE_NARRATION_RESUME_ENABLED: Final[bool] = (
+    os.environ.get('PRIVATE_NARRATION_RESUME_ENABLED') == 'true'
+)
 
 # S3 settings (used when STORAGE_BACKEND=s3)
 AWS_ACCESS_KEY_ID: Final[str] = os.environ.get('AWS_ACCESS_KEY_ID', '')
@@ -132,7 +135,7 @@ except ValueError:
     SEMANTIC_TOKEN_TIMEOUT: Final[int] = 360
 
 # Maximum wall-clock time a job may hold the GPU semaphore (seconds).
-# A job that exceeds this is killed and marked failed so the queue unblocks.
+# The application stops awaiting a job at this limit. It cannot stop a VM.
 # Default 28800 (8 h): covers long book chapters (~6000 words × 10 segments × ~19 min/segment
 # ≈ 3.2 h) plus quality-check re-synthesis overhead and narration phase.
 try:

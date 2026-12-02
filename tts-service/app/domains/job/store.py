@@ -234,7 +234,9 @@ class JobStore:
             self._cleanup_expired_memory_jobs()
             return job_id in self.memory_store
 
-    async def create_if_not_exists(self, job_id: str, job_data: dict[str, Any]) -> bool:
+    async def create_if_not_exists(
+        self, job_id: str, job_data: dict[str, Any], *, durable: bool = False
+    ) -> bool:
         """
         Atomically create a job if it does not already exist.
 
@@ -261,11 +263,16 @@ class JobStore:
                 )
                 return created is not None
             except Exception as exc:
+                if durable:
+                    raise RuntimeError('Durable job admission is uncertain') from exc
                 logger.error(
                     f'Redis create_if_not_exists failed: {exc}. '
                     'Using in-memory fallback for this operation (Redis connection preserved)'
                 )
                 # Do NOT permanently disable Redis — this may be a transient error.
+
+        if durable:
+            raise RuntimeError('Durable job admission requires Redis')
 
         async with self.lock:
             if job_id in self.memory_store:
@@ -591,6 +598,19 @@ async def reap_orphaned_jobs(job_store: JobStore) -> dict[str, int]:
     for job_id, job_data in jobs.items():
         status = job_data.get('status')
         if not status or status in TERMINAL_STATES:
+            continue
+
+        if job_data.get('article_sha256'):
+            if status not in ('blocked', 'stopped'):
+                await job_store.update(
+                    job_id,
+                    {
+                        'status': 'blocked',
+                        'error': 'Worker interrupted; reconcile the previous attempt before explicit resume',
+                        'safe_to_resume': False,
+                    },
+                )
+                counts['held_private'] += 1
             continue
 
         if status == 'queued':

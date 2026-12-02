@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import math
 import os
@@ -184,6 +185,8 @@ class TTSEngine:
 
                 voice_path = Path(VOICE_SAMPLE_PATH)
                 if voice_path.exists():
+                    with voice_path.open('rb') as reference:
+                        voice_digest = hashlib.file_digest(reference, 'sha256').hexdigest()
                     logger.info('Pre-computing voice clone prompt: %s', voice_path)
                     # Use ICL mode when a reference transcription is provided (better quality).
                     # Fall back to x-vector-only mode when ref_text is empty — ICL mode
@@ -195,6 +198,9 @@ class TTSEngine:
                         x_vector_only_mode=use_x_vector_only,
                     )
                     self._cached_voice_path = str(voice_path)
+                    with voice_path.open('rb') as reference:
+                        if hashlib.file_digest(reference, 'sha256').hexdigest() == voice_digest:
+                            self.voice_reference_sha256 = voice_digest
                     logger.info(
                         'Voice clone prompt cached (mode: %s)',
                         'x-vector-only' if use_x_vector_only else 'ICL',
@@ -466,6 +472,7 @@ def get_tts_engine() -> TTSEngine:
             _engine._cached_voice_path: Optional[str] = None
             _engine._cached_voice_prompt = None
             _engine._reference_f0: float | None = None
+            _engine.voice_reference_sha256: str | None = None
     return _engine
 
 
