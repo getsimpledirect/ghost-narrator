@@ -338,7 +338,6 @@ async def test_redis_outage_during_timeout_write_keeps_job_held(
 
     fixture.behavior[fixture.texts[1]] = hang
     monkeypatch.setattr(tts_job, 'MAX_JOB_DURATION_SECONDS', 2)
-    monkeypatch.setattr(tts_api, 'MAX_JOB_DURATION_SECONDS', 2)
 
     with tempfile.TemporaryDirectory(prefix='gnr-', dir='/tmp') as directory:
         redis_socket = Path(directory) / 'r.sock'
@@ -512,6 +511,20 @@ async def test_queued_job_holds_after_worker_loses_redis(fixture, monkeypatch, p
 
 
 @pytest.mark.asyncio
+async def test_expired_local_attempt_overrides_queued_redis_with_worker_lock_held(fixture):
+    attempt = checkpoints.CheckpointRun(
+        fixture.sample.parent, JOB, ARTICLE, SCRIPT, 'founder-reality'
+    )
+    with attempt.claim(None):
+        attempt.start_processing(0)
+        assert (await fixture.store.get(JOB))['status'] == 'queued'
+        status = await tts_api.get_status(JOB)
+        assert status.status == 'blocked'
+        assert 'Worker state is unknown' in status.error
+        assert status.safe_to_resume is False
+
+
+@pytest.mark.asyncio
 async def test_attempt_limit(fixture):
     fixture.behavior['fail_transcript'] = fixture.texts[1]
     await fixture.run()
@@ -582,6 +595,10 @@ async def test_private_admission_holds_without_redis_and_replays_same_request(fi
     with pytest.raises(HTTPException) as conflict:
         await submit(SCRIPT + '\n')
     assert conflict.value.status_code == 409
+    assert (await tts_api.get_status(first[0].job_id)).status == 'blocked'
+    [task] = first[1] + second[1]
+    await task()
+    assert (await tts_api.get_status(first[0].job_id)).status == 'completed'
 
 
 @pytest.mark.asyncio
@@ -615,6 +632,39 @@ async def test_legacy_submission_cannot_reclaim_private_job_id_during_redis_outa
         await tts_api.generate(legacy_tasks, request)
     assert conflict.value.status_code == 409
     assert not legacy_tasks.tasks
+
+
+@pytest.mark.asyncio
+async def test_lost_admission_acknowledgment_reports_unknown_without_scheduling(fixture):
+    job_id = 'fixture-lost-admission'
+    fixture.store.use_redis = True
+    redis = AsyncMock()
+    redis.set.side_effect = [ConnectionError('Redis committed but acknowledgment was lost'), None]
+    fixture.store.redis_client = redis
+    request = GenerateRequest(
+        text=SCRIPT,
+        job_id=job_id,
+        site_slug='founder-reality',
+        article_sha256=ARTICLE,
+        preserve_source_wording=True,
+    )
+
+    tasks = BackgroundTasks()
+    with pytest.raises(HTTPException) as unavailable:
+        await tts_api.generate(tasks, request)
+    assert unavailable.value.status_code == 503
+    assert not tasks.tasks
+
+    redis.get.return_value = redis.set.await_args.args[1]
+    status = await tts_api.get_status(job_id)
+    assert status.status == 'blocked'
+    assert 'Worker state is unknown' in status.error
+    assert status.safe_to_resume is False
+    assert (await tts_api.generate(tasks, request)).status == 'blocked'
+    with pytest.raises(HTTPException) as rejected:
+        await tts_api.resume_job(tasks, job_id)
+    assert rejected.value.status_code == 409
+    assert not tasks.tasks
 
 
 def test_worker_process_exit_releases_reconciliation_lock(tmp_path):

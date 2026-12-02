@@ -174,7 +174,7 @@ async def run_tts_job(
             if checkpoints:
                 checkpoints.remaining()
             job = await job_store.get(job_id)
-            if checkpoints and not job:
+            if checkpoints and (not job or job.get('status') not in ('processing', 'paused')):
                 raise WorkerStateUnknown(
                     'Worker state is unknown. Redis job state could not be verified.'
                 )
@@ -372,7 +372,7 @@ async def run_tts_job(
         async with get_gpu_semaphore():
             logger.info(f'[{job_id}] GPU slot acquired')
             if checkpoints:
-                checkpoints.deadline = time.monotonic() + MAX_JOB_DURATION_SECONDS
+                checkpoints.start_processing(MAX_JOB_DURATION_SECONDS)
                 voice_digest = sha256_file(Path(VOICE_SAMPLE_PATH))
                 if voice_digest != getattr(engine, 'voice_reference_sha256', None):
                     raise CheckpointConflict('Restart the worker with its pinned reference voice')

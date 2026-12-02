@@ -184,9 +184,11 @@ checks article approval and current source freshness.
 Use `GET /tts/status/{job_id}` for progress. The worker saves each terminal
 outcome in the attempt receipt before updating Redis. An exact status read can
 recover that outcome after Redis returns. If the worker state cannot be verified,
-the status shows a blocked job with `safe_to_resume: false`, including a claimed
-job abandoned before its processing state reached Redis. An application
-timeout after the first accepted clip would return these fields:
+the status shows a blocked job with `safe_to_resume: false`. A Redis admission
+without a confirmed worker claim reports unknown. A claimed job abandoned before
+its processing state reached Redis also holds. The attempt receipt stores the
+application deadline so stale queue status cannot conceal an expired attempt.
+An application timeout after the first accepted clip can return this status.
 
 ```json
 {

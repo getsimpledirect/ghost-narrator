@@ -49,7 +49,6 @@ from fastapi.responses import FileResponse
 from app.api.dependencies import require_api_key
 from app.config import (
     GCS_AUDIO_PREFIX,
-    MAX_JOB_DURATION_SECONDS,
     MAX_JOB_ID_LENGTH,
     MAX_TEXT_LENGTH,
     OUTPUT_DIR,
@@ -236,6 +235,8 @@ async def generate(
     }
     if private:
         initial_data.update(
+            # The Redis reservation alone cannot prove the worker was scheduled.
+            status='admitting',
             article_sha256=request.article_sha256,
             script_sha256=sha256_text(request.text),
             verified_clips=0,
@@ -332,19 +333,21 @@ def _private_job_status(checkpoints: CheckpointRun, job: dict) -> dict:
             if status['safe_to_resume'] and checkpoints.worker_is_active():
                 status['safe_to_resume'] = False
             return status
-        if job['status'] == 'completed':
+        if job['status'] in ('admitting', 'completed'):
             return {**job, **_WORKER_STATE_UNKNOWN}
-        if job['status'] in ('processing', 'paused'):
-            started_at = job.get('started_at')
+        if job['status'] in ('queued', 'processing', 'paused'):
+            deadline = receipt.get('deadline_at') if receipt else None
+            deadline_unknown = deadline is None and job['status'] != 'queued'
+            deadline_expired = deadline is not None and (
+                not isinstance(deadline, (int, float)) or time.time() >= deadline
+            )
             if (
                 not receipt
-                or not isinstance(started_at, (int, float))
-                or time.time() >= started_at + MAX_JOB_DURATION_SECONDS
+                or deadline_unknown
+                or deadline_expired
                 or not checkpoints.worker_is_active()
             ):
                 return {**job, **_WORKER_STATE_UNKNOWN}
-        if job['status'] == 'queued' and receipt and not checkpoints.worker_is_active():
-            return {**job, **_WORKER_STATE_UNKNOWN}
         return job
     except (CheckpointConflict, OSError):
         return {**job, **_WORKER_STATE_UNKNOWN}

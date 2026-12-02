@@ -154,12 +154,21 @@ class CheckpointRun:
             raise CheckpointConflict('Previous attempt does not match the exact narration request')
         return receipt
 
-    def record_outcome(self, outcome: dict) -> None:
+    def _open_attempt(self) -> dict:
         receipt = self.read_attempt()
         if not receipt or receipt['attempt'] != self.attempt:
             raise CheckpointConflict('The worker no longer owns this attempt receipt')
         if 'outcome' in receipt:
             raise CheckpointConflict('The attempt already has a terminal outcome')
+        return receipt
+
+    def start_processing(self, timeout: float) -> None:
+        receipt = self._open_attempt()
+        self.deadline = time.monotonic() + timeout
+        _write_json(self.attempt_file, {**receipt, 'deadline_at': time.time() + timeout})
+
+    def record_outcome(self, outcome: dict) -> None:
+        receipt = self._open_attempt()
         _write_json(self.attempt_file, {**receipt, 'outcome': outcome})
 
     def worker_is_active(self) -> bool:
