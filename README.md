@@ -18,17 +18,18 @@ The installer creates local credentials and starts TTS and Redis. It keeps the m
 
 ## Generate an MP3
 
-Install the lightweight client on the machine that will submit jobs. Python 3.10 or newer is sufficient for the CLI.
+The lightweight client requires Python 3.10 or newer. For a client on the server, export the bearer key from the generated standalone configuration before submitting a job.
 
 ```bash
 python -m pip install ./cli
+export VINCI_NARRATOR_API_KEY="$(sed -n 's/^NARRATOR_TTS_API_KEY=//p' .env.standalone)"
 vinci-narrator health --json
 vinci-narrator voices add george --sample authorized-reference.wav
 vinci-narrator generate --voice george --input approved.txt \
   --output approved.mp3 --require-verification --json
 ```
 
-These commands use the named-voice and artifact-evidence API. Use a compatible server and inject its bearer key as `VINCI_NARRATOR_API_KEY`. The [CLI reference](cli/README.md) covers endpoint configuration, earlier server revisions and async recovery. For direct HTTP clients, use the [API reference](tts-service/README.md#api-endpoints) or the server's `/openapi.json`.
+These commands use the named-voice and artifact-evidence API. A remote client needs the authorized endpoint and bearer key. See the [CLI reference](cli/README.md) for private connections, earlier server revisions and async recovery. For direct HTTP clients, use the [API reference](tts-service/README.md#api-endpoints) or the server's `/openapi.json`.
 
 The CLI submits exact text and asks for transcript verification on compatible servers. For Founder Reality, use the approved narration-ready text verbatim and keep audio review and publication in the editorial workflow.
 

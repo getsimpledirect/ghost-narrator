@@ -1,22 +1,14 @@
 # Vinci Narrator TTS service and API
 
-A FastAPI service wrapping **Qwen3-TTS** for high-fidelity voice cloning and professional narration.
+The FastAPI service uses **Qwen3-TTS** to generate MP3s from text and an authorized reference recording.
 
 ## Python Version
 
 This service requires **Python 3.12**. Use Docker (recommended) which handles the correct Python version automatically.
 
-## Build Information
+## Build information
 
-**First build time**: depends heavily on network and image cache; the November 2026 L4 trial took about 8 minutes
-**Cached rebuild**: 1-3 minutes
-**Docker resources required**: 8GB RAM; use a 100GB worker disk for a clean CUDA build (the trial worker used about 61GB after image build and model setup)
-
-**Runtime Resources:**
-- **CPU Mode**: supported by the application, but the repository's current Dockerfile is CUDA/Linux based
-- **GPU Mode**: the maintained container path; actual memory depends on the selected 0.6B/1.7B model and quality tier
-
-The Dockerfile uses **uv** (by Astral) for blazingly fast and deterministic dependency resolution, completely replacing legacy pip installations.
+The maintained container path uses CUDA on amd64 Linux. The application also has a CPU tier that needs a compatible runtime. The November 2026 L4 trial took about eight minutes to build and used about 61 GB after image build and model setup. Size disk, host RAM and VRAM for the selected model and workload. The [quick start](QUICKSTART.md#start-an-isolated-server) lists the host prerequisites.
 
 ## Quick start
 
@@ -35,8 +27,7 @@ The command '/bin/sh -c ...' returned a non-zero code: 137
 ```
 
 **Solution:**
-1. Increase Docker Desktop memory allocation: Settings → Resources → Memory → 8GB+
-2. Close other applications during build
+Check the Linux Docker host’s memory and the build process limits. Retry within the approved host budget after identifying which stage ran out of memory.
 
 #### 2. Disk Space Error
 
@@ -45,11 +36,7 @@ The command '/bin/sh -c ...' returned a non-zero code: 137
 no space left on device
 ```
 
-**Solution:**
-```bash
-docker system prune -a --volumes
-# For a clean CUDA build, use a 100GB worker disk with roughly 65GB free
-```
+Use `docker system df` and `df -h` to identify which filesystem is full. Keep Redis, voice, model cache and output volumes. Use the host's retention process to reclaim verified disposable build cache.
 
 #### 3. Network Timeout
 
@@ -61,44 +48,23 @@ docker system prune -a --volumes
 
 ```bash
 cd tts-service
-docker build --progress=plain --no-cache -t ghost-tts-service:latest .
+docker build --progress=plain -t vinci-narrator-tts:local .
 ```
 
-### Build Architecture
+### Build architecture
 
-The Dockerfile uses **uv** to provide a fast and deterministic build process:
+The Dockerfile builds a FlashAttention wheel against the CUDA/PyTorch image, uses uv to install the service dependencies, and checks critical imports. Model weights load on service startup. The standalone deployment keeps the model cache in a named volume.
 
-1. **System Dependencies**: Installs ffmpeg and build essentials.
-2. **uv Package Manager**: Installs uv for blazingly fast dependency resolution.
-3. **Requirement Resolution**: Resolves and installs all PyTorch and ML packages from `requirements.txt`.
-4. **Model Pre-download**: Downloads Qwen3-TTS and Whisper weights during build (optional).
-5. **Validation**: Verifies critical imports (torch, transformers, fastapi) work correctly.
+## Local development
 
-## Local Development
+Use the recommended [standalone installer](QUICKSTART.md) from the repository root. For a compatible native service development environment, run the following from `tts-service/`. Set `REDIS_URL` to the authorized local Redis instance when testing restart behavior.
 
 ```bash
-# Create virtual environment with Python 3.12
 python3.12 -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
-
-# Install dependencies using uv
+source venv/bin/activate
 uv pip install -r requirements.txt
-
-# Run the service
-uvicorn app.main:app --host 0.0.0.0 --port 8020 --reload
-```
-
-### Environment Variables (Local Development)
-
-Create a `.env` file:
-
-```env
-VOICE_SAMPLE_PATH=./voices/default/reference.wav
-TTS_LANGUAGE=en
-SINGLE_SHOT_OVERLAP_MS=500
-DEVICE=cpu
-STORAGE_BACKEND=local
-N8N_CALLBACK_URL=http://localhost:5678/webhook/tts-callback
+export TTS_API_KEY="$(openssl rand -hex 32)"
+uvicorn app.main:app --host 127.0.0.1 --port 8020 --reload
 ```
 
 ## Architecture
@@ -145,7 +111,7 @@ Content-Type: application/json
 }
 ```
 
-On earlier servers, `preserve_source_wording` defaults to `false`. A compatible standalone server defaults to source-preserving generation and keeps the legacy Ghost rewrite behavior for its existing callers. When `preserve_source_wording` is true, the service bypasses the narration LLM and sends the supplied plain text directly to synthesis. Use it only after the caller has made tables, links and other non-spoken structures narration-ready. This mode also fails closed when Whisper ASR is unavailable. A retry that passes acoustic checks but still exceeds the transcript WER threshold continues through the remaining response-ladder strategies; the job fails if none is transcript-safe. Loudness-consistency replacements are rechecked the same way, so an acoustic-only retry is never enough. Whisper long-form audio is retried with timestamp generation enabled; a second ASR failure remains unavailable and therefore fails a strict job.
+On earlier servers, `preserve_source_wording` defaults to `false`. A compatible standalone server defaults to source-preserving, verified generation. In a deployment configured with the legacy n8n callback, omitted fields preserve the legacy rewrite and unverified defaults. Explicit `preserve_source_wording: true` and `verification_mode: "verified"` select the strict path. When `preserve_source_wording` is true, the service bypasses the narration LLM and sends the supplied plain text directly to synthesis. Use it only after the caller has made tables, links and other non-spoken structures narration-ready. This mode also fails closed when Whisper ASR is unavailable. A retry that passes acoustic checks but still exceeds the transcript WER threshold continues through the remaining response-ladder strategies; the job fails if none is transcript-safe. Loudness-consistency replacements are rechecked the same way, so an acoustic-only retry is never enough. Whisper long-form audio is retried with timestamp generation enabled; a second ASR failure remains unavailable and therefore fails a strict job.
 
 ### Check Status
 
@@ -198,7 +164,7 @@ Response:
 ### Additional Health Endpoints
 
 ```bash
-GET /health/ready    # Kubernetes readiness probe — returns {"ready": true} when engine is fully initialized
+GET /health/ready    # Model readiness; compatible revisions also return voice_available
 GET /health/live     # Kubernetes liveness probe — returns {"alive": true} if service is responsive
 GET /health/detailed # Component-level breakdown for debugging
 ```
@@ -208,7 +174,8 @@ GET /health/detailed # Component-level breakdown for debugging
 ```bash
 POST /tts/pause/{job_id}    # Pause an active job
 POST /tts/resume/{job_id}   # Resume a paused job
-DELETE /tts/{job_id}        # Delete a job and clean up its files
+DELETE /tts/{job_id}?cancel_only=true  # Cancel active work while retaining the job record
+DELETE /tts/{job_id}        # Legacy deletion; may remove job records and files
 GET /tts/jobs               # List all jobs
 ```
 
@@ -245,12 +212,11 @@ ffprobe -v quiet -show_entries stream=codec_name,sample_rate,channels \
 |----------|---------|-------------|
 | `VOICE_SAMPLE_PATH` | `/app/voices/default/reference.wav` | Path to reference voice WAV |
 | `VOICE_SAMPLE_REF_TEXT` | *(empty)* | Transcription of the reference audio. When set, uses ICL mode (higher-quality cloning). When empty, uses x-vector-only mode (no transcription needed — default). |
-| `TTS_LANGUAGE` | `en` | BCP-47 language code |
+| `TTS_LANGUAGE` | `auto` | Language code or automatic selection |
 | `SINGLE_SHOT_SEGMENT_WORDS` | *(tier default)* | Words per studio segment — overrides the active tier default (CPU 100 / LOW 80 / MID 70 / HIGH 60); clamped to 30-300 |
 | `SINGLE_SHOT_OVERLAP_MS` | `500` | Overlap crossfade in milliseconds |
-| `DEVICE` | `cpu` | PyTorch device: `cpu` or `cuda` |
 | `MAX_WORKERS` | `4` | Thread pool size for parallel synthesis (CPU mode) |
-| `HARDWARE_TIER` | `auto` | Hardware tier: auto/cpu/low/mid/high |
+| `HARDWARE_TIER` | Auto-detected | Optional tier override: `cpu_only`, `low_vram`, `mid_vram` or `high_vram` |
 | `REDIS_URL` | `redis://localhost:6379/0` | Redis connection URL for job persistence |
 | `REDIS_JOB_TTL` | `86400` | Job retention time in seconds (24 hours) |
 | `STORAGE_BACKEND` | `local` | Storage backend: local/gcs/s3 |
@@ -258,7 +224,7 @@ ffprobe -v quiet -show_entries stream=codec_name,sample_rate,channels \
 | `S3_BUCKET_NAME` | - | AWS S3 bucket name (if using S3) |
 | `GCS_AUDIO_PREFIX` | `audio/articles` | Storage path prefix for uploads |
 | `N8N_CALLBACK_URL` | - | Webhook URL for job completion |
-| `MAX_JOB_DURATION_SECONDS` | `28800` | Hard wall-clock limit per job (min 300s). If a job exceeds this inside the GPU slot, the semaphore is released and the job fails with a timeout error rather than blocking the queue indefinitely. |
+| `MAX_JOB_DURATION_SECONDS` | `28800` | Application job timeout in seconds (minimum 300). After a timeout, reconcile the job ID and worker state before resubmitting. |
 | `DRY_RUN_GATE` | `false` | Acoustic quality gate mode. `false` = enforce (reject segments that fail quality checks). `true` = shadow/calibration mode (log failures but pass all segments through). |
 
 ### Hardware Tiers
@@ -280,72 +246,11 @@ The application includes parallel chunk synthesis and a `MAX_WORKERS` setting fo
 
 The maintained service image uses CUDA. Select a GPU with enough measured VRAM and test the image, quality settings and workload on the intended host. See the [quick start](QUICKSTART.md#start-an-isolated-server).
 
-## Redis Job Persistence
+## Redis job persistence
 
-**Jobs are persisted to Redis by default!**
+The standalone stack uses Redis with append-only persistence. Job records expire after the configured TTL. On a compatible server, queued jobs with a pinned reference can resume after restart. Processing and paused jobs interrupted by restart can fail. A memory-backed job store lasts for one service process. Check `job_store` and `jobs_count` in `GET /health`, and see the [operations guide](../docs/OPERATIONS.md#storage-and-recovery).
 
-### Why Redis?
-
-- **No data loss**: Jobs survive container restarts
-- **Persistent state**: Running jobs can be recovered after crashes
-- **Automatic fallback**: If Redis is unavailable, falls back to in-memory storage
-
-### How It Works
-
-1. All job state (queued, processing, completed, failed) is stored in Redis
-2. Jobs are kept for 24 hours by default (configurable with `REDIS_JOB_TTL`)
-3. If Redis connection fails, service automatically uses in-memory storage
-4. Redis uses AOF (Append-Only File) persistence with `fsync` every second
-
-### Monitoring
-
-The `/health` endpoint shows storage status:
-
-```json
-{
-  "status": "healthy",
-  "device": "cpu",
-  "model": "qwen3-tts-0.6b",
-  "voice_sample": true,
-  "model_loaded": true,
-  "reference_audio_present": true,
-  "reference_text_present": true,
-  "tts_engine_ready": true,
-  "job_store": "redis",
-  "jobs_count": 5,
-  "max_workers": 4,
-  "executor_active": true,
-  "storage_client_active": true
-}
-```
-
-- `job_store`: `"redis"` (persistent) or `"memory"` (ephemeral)
-- `jobs_count`: Total jobs in storage
-
-## Performance Optimizations
-
-### 1. Parallel Chunk Synthesis (CPU Mode)
-- Multiple chunks processed simultaneously using ThreadPoolExecutor
-- Up to **4x faster** on CPU with default 4 workers
-- Configure with `MAX_WORKERS` environment variable
-
-### 2. Resource Reuse
-- **Storage Client**: Single reusable instance
-- **HTTP Client**: Connection pooling with keepalive
-- Initialized at startup, shared across all requests
-
-### 3. Streaming Concatenation
-- Automatic for large files (>10 chunks)
-- **Up to 80% memory reduction** for long articles
-- Prevents OOM errors on 5000+ word articles
-
-### 4. Smart Processing Strategy
-- CPU mode + multiple chunks → Parallel synthesis
-- GPU mode → Sequential processing (optimal for CUDA)
-- Large files → Streaming concatenation
-- Small files → Standard concatenation (faster)
-
-### Performance benchmarks
+## Performance benchmarks
 
 The November 2026 Founder Reality trial ran a 2,717-word job on one L4 in about 2 hours 10 minutes. A clean image build and model setup consumed about 61 GB in that trial. Best-of-N synthesis, transcript checks and segment recovery make timing sensitive to model, text and quality settings. Measure wall time, VRAM, host RAM, output size and recovery on the selected deployment.
 
@@ -484,16 +389,6 @@ tts-service/
 | `app/domains/job/tts_job.py` | Complete TTS pipeline orchestration |
 | `app/utils/text.py` | Sentence-boundary text chunking |
 
-### Running the Service
-
-```bash
-# With Docker Compose (recommended)
-docker compose up -d
-
-# Or run directly (requires Python 3.12)
-uvicorn app.main:app --host 0.0.0.0 --port 8020 --reload
-```
-
 ### Running Tests
 
 ```bash
@@ -514,7 +409,7 @@ This project follows PEP 8 conventions enforced by ruff:
 
 ## License
 
-Part of the Ghost Narrator project. See main repository LICENSE.
+Vinci Narrator uses the [repository MIT license](../LICENSE).
 
 ## Support
 

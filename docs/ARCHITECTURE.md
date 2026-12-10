@@ -146,7 +146,7 @@ API endpoints are rate-limited to prevent abuse:
 
 ## Hardware Tier Detection
 
-Ghost Narrator auto-detects your hardware at startup and selects the optimal TTS model and output settings.
+Vinci Narrator detects the hardware tier and uses that tier’s default TTS model and output settings.
 
 | Tier | VRAM | TTS Model | LLM | Output Quality | Features |
 |---|---|---|---|---|---|
@@ -261,17 +261,7 @@ no space left on device
 write /var/lib/docker: no space left on device
 ```
 
-**Solution:**
-```bash
-# Clean Docker system
-docker system prune -a --volumes
-
-# Check disk usage
-docker system df
-
-# For a clean CUDA build, use a 100GB worker disk with roughly 65GB free
-df -h
-```
+Use `docker system df` and `df -h` to locate the full filesystem. Preserve the service volumes and follow the [storage guidance](OPERATIONS.md#storage-and-recovery) before cleaning build cache.
 
 #### 4. Network Timeout
 ```
@@ -460,7 +450,7 @@ Reference encoding happens once at startup. Budget trials from observed end-to-e
 
 ### 3. Ollama / vLLM — The Script Writer
 
-Ghost Narrator bundles a **Qwen3.5 LLM** for narration rewriting. The backend is selected automatically by hardware tier:
+The optional Ghost and n8n stack can use **Qwen3.5** for narration rewriting. Its bundled backend is selected by hardware tier:
 
 | Tier | LLM Backend | Model | Context |
 |---|---|---|---|
@@ -627,7 +617,7 @@ Optional checks (skip if unavailable):
 
 ## Storage Backends
 
-Ghost Narrator supports three storage backends, configured via `STORAGE_BACKEND` in `.env`.
+Standalone uses local storage. The legacy integration uses `STORAGE_BACKEND` in `.env` to select local, GCS or S3 storage.
 
 ### Local (default)
 
@@ -666,37 +656,7 @@ Run guided setup: `bash scripts/setup-storage.sh s3`
 
 ## Voice Profiles
 
-Ghost Narrator supports multiple voice profiles stored in `tts-service/voices/`. Each profile is a subdirectory containing a `reference.wav` file.
-
-```
-tts-service/voices/
-├── default/
-│   └── reference.wav      # Default voice (used when no profile specified)
-├── host/
-│   └── reference.wav      # Alternative voice for host intros
-└── guest/
-    └── reference.wav      # Guest narrator voice
-```
-
-Set the default voice in `.env`:
-```env
-VOICE_PROFILE=default
-```
-
-Override per-request via the `voice_profile` field in the TTS API:
-```json
-{
-  "text": "Your article text...",
-  "voice_profile": "host"
-}
-```
-
-**Voice sample requirements:**
-- Format: WAV, PCM 16-bit, 22050 Hz mono
-- Duration: 5–60 seconds (longer = better quality)
-- Content: Clear speech, no background noise
-
----
+Register authorized WAVs through the [voice API](../tts-service/README.md#api-endpoints) or `vinci-narrator voices add`. A job selects a profile with `voice_profile`. Standalone stores references in the private voice volume. Legacy Compose mounts `tts-service/voices/`. In either case the default recording lives at `default/reference.wav` and named recordings at `profiles/NAME.wav` within the voice directory.
 
 ## VRAM Budget & Resource Planning
 
@@ -1359,7 +1319,7 @@ In n8n UI, open the workflow → click **"Test Workflow"** → manually trigger 
 
 ## Backfilling Audio for Existing Posts
 
-The Ghost Narrator pipeline processes articles automatically when they are published. For posts that existed before the pipeline was set up, the `scripts/backfill-audio` scripts submit the same n8n pipeline retroactively — discovering posts that need narration, triggering all of them, and exiting. The TTS service then processes them serially on the GPU while you monitor or walk away.
+When the optional Ghost publication workflow is enabled, it submits articles after the publish webhook. For posts that existed before the pipeline was set up, the `scripts/backfill-audio` scripts submit the same n8n pipeline retroactively — discovering posts that need narration, triggering all of them, and exiting. The TTS service then processes them serially on the GPU while you monitor or walk away.
 
 ### When to Use This
 
