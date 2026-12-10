@@ -28,7 +28,7 @@ Defines all data transfer objects (DTOs) for the TTS service API.
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -63,12 +63,21 @@ class GenerateRequest(BaseModel):
         max_length=100,
         description="Name of voice profile to use for cloning. Defaults to 'default'.",
     )
-    preserve_source_wording: bool = Field(
-        default=False,
+    preserve_source_wording: bool | None = Field(
+        default=None,
         description=(
-            'Skip the LLM narration rewrite and synthesize the narration-ready input '
-            'exactly. The caller remains responsible for converting tables and other '
-            'non-spoken structures before submission.'
+            'Standalone default is true. Exact mode sends the supplied script to TTS '
+            'without rewriting or removing markup. Supply narration-ready text. '
+            'Set false to opt into rewriting. Omission on legacy Ghost publish and '
+            'backfill job IDs preserves their rewrite behavior.'
+        ),
+    )
+
+    verification_mode: Literal['verified', 'unverified'] | None = Field(
+        default=None,
+        description=(
+            'Require Whisper fidelity and acoustic checks, or explicitly allow unverified '
+            'output. Defaults to verified except for legacy Ghost rewrite requests.'
         ),
     )
 
@@ -96,7 +105,52 @@ class GenerateResponse(BaseModel):
     """Response after submitting a TTS job."""
 
     job_id: str = Field(..., description='Unique job identifier.')
-    status: str = Field(..., description="Initial job status. Always 'queued' for new jobs.")
+    status: str = Field(
+        ..., description='Queued for new jobs, or the current state for an idempotent replay.'
+    )
+
+
+class VerificationEvidence(BaseModel):
+    mode: Literal['verified', 'unverified']
+    status: Literal['pending', 'passed', 'failed', 'unavailable', 'skipped']
+    word_error_rate: float | None = Field(
+        None, description='Reference-word-weighted WER over accepted segment WAVs before mastering.'
+    )
+    wer_threshold: float | None = Field(None, description='Maximum accepted WER per segment.')
+    checked_segments: int = 0
+    regenerated_segments: list[int] = Field(
+        default_factory=list,
+        description='Zero-based segment indices sent through synthesis recovery.',
+    )
+    failed_segments: list[int] = Field(
+        default_factory=list,
+        description='Zero-based segment indices that exhausted mandatory checks.',
+    )
+    acoustic_metrics: dict[str, float] | None = None
+
+
+class ArtifactEvidence(BaseModel):
+    format: Literal['mp3']
+    size_bytes: int
+    sha256: str
+    download_url: str
+
+
+class JobProgress(BaseModel):
+    phase: Literal[
+        'queued', 'narration', 'synthesis', 'verification', 'mastering', 'upload', 'completed'
+    ]
+    segments_completed: int | None = None
+    segments_total: int | None = None
+
+
+class APIError(BaseModel):
+    code: str
+    message: str
+
+
+class APIErrorResponse(BaseModel):
+    detail: APIError
 
 
 class StatusResponse(BaseModel):
@@ -107,14 +161,14 @@ class StatusResponse(BaseModel):
     job_id: str = Field(..., description='Unique job identifier.')
     status: str = Field(
         ...,
-        description='Current status: queued, processing, paused, completed, or failed.',
+        description='Current status: queued, processing, paused, completed, failed, or cancelled.',
     )
     gcs_uri: Optional[str] = Field(
         default=None,
         description=(
             'Public URL or storage URI of the generated audio file. '
-            'Populated when the job completes. Format depends on storage backend: '
-            'a `gs://` URI for GCS, an `https://` URL for S3, or a local file path.'
+            'Populated when the job completes: local://, gs://, or s3://. '
+            'Use artifact.download_url for authenticated HTTP retrieval.'
         ),
     )
     error: Optional[str] = Field(default=None, description="Error message when status is 'failed'.")
@@ -126,6 +180,20 @@ class StatusResponse(BaseModel):
     duration_seconds: Optional[float] = Field(
         default=None, description='Processing duration in seconds.'
     )
+
+    voice_profile: str | None = None
+    voice_reference_id: str | None = None
+    input_sha256: str | None = None
+    model: str | None = None
+    generation_config: dict[str, Any] | None = None
+    narration_mode: Literal['source_preserved', 'rewrite'] | None = None
+    processing_seconds: float | None = None
+    audio_duration_seconds: float | None = None
+    verification: VerificationEvidence | None = None
+    artifact: ArtifactEvidence | None = None
+    progress: JobProgress | None = None
+    error_code: str | None = None
+    warnings: list[APIError] = Field(default_factory=list)
 
 
 class JobListResponse(BaseModel):
@@ -159,6 +227,34 @@ class JobListResponse(BaseModel):
             'pagination. Insertion order reflects the requested sort.'
         ),
     )
+
+
+class VoiceUploadResponse(BaseModel):
+    profile: str
+    status: Literal['created']
+    voice_reference_id: str
+
+
+class VoiceListResponse(BaseModel):
+    profiles: list[str]
+    count: int
+
+
+class VoiceDeleteResponse(BaseModel):
+    profile: str
+    status: Literal['deleted']
+
+
+class JobDeleteResponse(BaseModel):
+    job_id: str
+    status: Literal['cancelled', 'deleted']
+    message: str | None = None
+
+
+class ReadinessResponse(BaseModel):
+    ready: bool
+    voice_available: bool | None = None
+    reason: str | None = None
 
 
 class HealthResponse(BaseModel):

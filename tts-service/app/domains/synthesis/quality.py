@@ -29,8 +29,10 @@ using ffmpeg-based analysis.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import subprocess
+from pathlib import Path
 
 from app.config import TARGET_LUFS
 
@@ -57,12 +59,56 @@ def apply_final_mastering(input_path: str, output_path: str) -> bool:
     return success
 
 
+def inspect_mp3(path: Path) -> tuple[float, int, str]:
+    """Fully decode an MP3 and return decoded seconds, byte length and SHA-256."""
+    from app.core.exceptions import InvalidArtifactError
+
+    try:
+        size = path.stat().st_size
+        if size <= 0:
+            raise InvalidArtifactError('Generated MP3 is empty')
+        result = subprocess.run(
+            [
+                'ffmpeg',
+                '-nostdin',
+                '-v',
+                'error',
+                '-xerror',
+                '-progress',
+                'pipe:1',
+                '-f',
+                'mp3',
+                '-i',
+                str(path),
+                '-map',
+                '0:a:0',
+                '-f',
+                'null',
+                '-',
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=True,
+        )
+        progress = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+        duration = int(progress['out_time_us']) / 1_000_000
+        if duration <= 0 or progress.get('progress') != 'end':
+            raise InvalidArtifactError('Generated MP3 has no decoded audio')
+        with path.open('rb') as audio:
+            return duration, size, hashlib.file_digest(audio, 'sha256').hexdigest()
+    except (OSError, subprocess.SubprocessError, KeyError, ValueError) as exc:
+        raise InvalidArtifactError(
+            'Generated MP3 is missing or could not be fully decoded'
+        ) from exc
+
+
 def validate_audio_quality(mp3_path: str) -> dict:
     """
     Run ffprobe/ffmpeg quality checks on final output.
 
     Returns dict of results. Logs warnings for failures.
-    Does NOT raise exceptions — audio pipeline must always deliver a file.
+    Failed subprocess checks leave their metrics absent.
 
     Args:
         mp3_path: Path to the final mastered MP3 file.
@@ -90,6 +136,8 @@ def validate_audio_quality(mp3_path: str) -> dict:
             timeout=120,
         )
 
+        if r.returncode != 0:
+            return results
         output = r.stderr
 
         # Parse integrated loudness and true peak from the final ebur128 summary.
@@ -142,6 +190,8 @@ def validate_audio_quality(mp3_path: str) -> dict:
             timeout=120,
         )
 
+        if r2.returncode != 0:
+            return results
         long_gaps = [line for line in r2.stderr.split('\n') if 'silence_duration' in line]
         results['long_silence_gaps_count'] = len(long_gaps)
         if long_gaps:

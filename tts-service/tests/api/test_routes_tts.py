@@ -62,10 +62,10 @@ class TestRateLimiter:
 class TestGenerateRequest:
     """Test source-preserving request semantics."""
 
-    def test_source_preserving_mode_is_explicit_and_defaults_off(self):
+    def test_omitted_source_mode_is_resolved_at_submission(self):
         from app.models.schemas import GenerateRequest
 
-        assert GenerateRequest(text='Article text').preserve_source_wording is False
+        assert GenerateRequest(text='Article text').preserve_source_wording is None
         request = GenerateRequest(
             text='Approved spoken script',
             preserve_source_wording=True,

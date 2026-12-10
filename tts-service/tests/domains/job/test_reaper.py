@@ -82,6 +82,8 @@ def _make_job(**fields) -> dict:
         'gcs_object_path': 'audio/articles/site/job.mp3',
         'site_slug': 'site',
         'resume_count': 0,
+        'voice_profile': 'fixture-name',
+        'voice_reference_id': 'test-reference-identity',
     }
     base.update(fields)
     return base
@@ -128,6 +130,16 @@ class TestReaperResumesQueuedJobs:
 
         record = await job_store.get('job-1')
         assert int(record['resume_count']) == 2
+
+
+async def test_pre_pin_queued_job_requires_new_submission(job_store, schedule_recorder):
+    await job_store.set('legacy-job', _make_job(voice_reference_id=None))
+
+    assert await reap_orphaned_jobs(job_store) == {'failed_voice_unbound': 1}
+    assert not schedule_recorder
+    record = await job_store.get('legacy-job')
+    assert record['status'] == 'failed'
+    assert 'new job ID' in record['error']
 
 
 class TestReaperFailsBudgetExceeded:
@@ -346,11 +358,11 @@ class TestReaperResilience:
         original_update = job_store.update
         call_count = {'n': 0}
 
-        async def maybe_failing_update(job_id, updates):
+        async def maybe_failing_update(job_id, updates, **kwargs):
             call_count['n'] += 1
             if job_id == 'bad-job':
                 raise RuntimeError('update failed for bad-job')
-            await original_update(job_id, updates)
+            return await original_update(job_id, updates, **kwargs)
 
         monkeypatch.setattr(job_store, 'update', maybe_failing_update)
 
