@@ -53,6 +53,7 @@ from app.config import (
     GCS_AUDIO_PREFIX,
     MAX_JOB_ID_LENGTH,
     MAX_TEXT_LENGTH,
+    N8N_CALLBACK_URL,
     OUTPUT_DIR,
     VALID_JOB_ID_PATTERN,
 )
@@ -179,8 +180,9 @@ def _existing_submission(
     summary='Submit a TTS job',
     description=(
         'Submit narration-ready text (up to 100,000 characters). Standalone defaults to '
-        'exact text and verified audio. Existing Ghost publish/backfill IDs keep their '
-        'legacy rewrite default. Explicit request values override these defaults. '
+        'exact text and verified audio. Deployments with an n8n callback and existing '
+        'Ghost publish/backfill IDs keep the legacy rewrite default. Explicit request '
+        'values override these defaults. '
         'Send the same job ID and request to replay a submission within the job store retention '
         'window. A replay keeps the originally selected reference. A different request returns 409. '
         'Poll status for verification and use its artifact download URL.'
@@ -232,14 +234,14 @@ async def generate(
 
     job_id = _sanitize_job_id(request.job_id)
     site_slug = request.site_slug or 'site'
-    ghost_job = job_id.startswith(
+    legacy_narration = bool(N8N_CALLBACK_URL) or job_id.startswith(
         (f'{site_slug.lower()}-pid-', f'backfill-{site_slug.lower()}-pid-')
     )
     preserve_source_wording = request.preserve_source_wording
     if preserve_source_wording is None:
-        preserve_source_wording = not ghost_job
+        preserve_source_wording = not legacy_narration
     mode = request.verification_mode or (
-        'unverified' if ghost_job and not preserve_source_wording else 'verified'
+        'unverified' if legacy_narration and not preserve_source_wording else 'verified'
     )
     if request.storage_path and Path(request.storage_path).parts[:1] == ('.work',):
         raise api_error(400, 'STORAGE_PATH_INVALID', 'Storage path is reserved')

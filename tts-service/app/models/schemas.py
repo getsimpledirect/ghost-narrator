@@ -68,8 +68,8 @@ class GenerateRequest(BaseModel):
         description=(
             'Standalone default is true. Exact mode sends the supplied script to TTS '
             'without rewriting or removing markup. Supply narration-ready text. '
-            'Set false to opt into rewriting. Omission on legacy Ghost publish and '
-            'backfill job IDs preserves their rewrite behavior.'
+            'Set false to opt into rewriting. Deployments with an n8n callback and legacy '
+            'Ghost publish/backfill job IDs use rewrite when omitted.'
         ),
     )
 
@@ -77,7 +77,7 @@ class GenerateRequest(BaseModel):
         default=None,
         description=(
             'Require Whisper fidelity and acoustic checks, or explicitly allow unverified '
-            'output. Defaults to verified except for legacy Ghost rewrite requests.'
+            'output. Defaults to verified except for legacy Ghost or n8n rewrite requests.'
         ),
     )
 

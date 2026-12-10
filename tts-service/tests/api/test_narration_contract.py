@@ -105,6 +105,7 @@ async def narrator(tmp_path, monkeypatch):
     monkeypatch.setattr(tts_job, 'OUTPUT_DIR', output)
     monkeypatch.setattr(tts, 'OUTPUT_DIR', output)
     monkeypatch.setattr(tts, 'get_job_store', lambda: job_store)
+    monkeypatch.setattr(tts, 'N8N_CALLBACK_URL', '')
     monkeypatch.setattr(tts_job, 'get_job_store', lambda: job_store)
     backend = LocalStorageBackend(output_dir=str(output))
     monkeypatch.setattr(tts_job, 'get_storage_backend', lambda: backend)
@@ -328,6 +329,61 @@ async def test_legacy_ghost_rewrite_and_default_transcript(narrator, monkeypatch
     assert result.status_code == 202
     assert (await status(narrator.http, 'explicit-rewrite'))['narration_mode'] == 'rewrite'
     assert seen == [SCRIPT, SCRIPT]
+
+
+async def test_legacy_static_workflow_keeps_default_and_honors_exact_override(
+    narrator, monkeypatch
+):
+    # This is the payload already-imported static n8n workflows send.
+    path = Path(config.VOICE_SAMPLE_PATH)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(wav_bytes(181))
+    monkeypatch.setattr(tts, 'N8N_CALLBACK_URL', 'http://n8n.test/webhook/tts-callback')
+
+    rewritten = 'This came from the legacy rewrite service.'
+    seen = []
+
+    async def rewrite(text):
+        seen.append(text)
+        yield rewritten
+
+    monkeypatch.setattr(
+        tts_job, 'get_narration_strategy', lambda: SimpleNamespace(narrate_iter=rewrite)
+    )
+    monkeypatch.setattr(quality_check, '_transcribe_wav', lambda _: rewritten)
+    body = {
+        'text': SCRIPT,
+        'job_id': 'my-book-chapter-1',
+        'storage_path': 'books/chapter-1.mp3',
+    }
+    response = await narrator.http.post('/tts/generate', json=body)
+    assert response.status_code == 202
+    legacy = await status(narrator.http, body['job_id'])
+    assert legacy['narration_mode'] == 'rewrite'
+    assert legacy['status'] == 'completed'
+    assert legacy['verification']['mode'] == 'unverified'
+    assert legacy['verification']['status'] == 'skipped'
+    assert seen == [SCRIPT]
+
+    monkeypatch.setattr(quality_check, '_transcribe_wav', lambda _: SCRIPT)
+    exact_id = 'my-book-chapter-2'
+    response = await narrator.http.post(
+        '/tts/generate',
+        json={
+            **body,
+            'job_id': exact_id,
+            'storage_path': 'books/chapter-2.mp3',
+            'preserve_source_wording': True,
+            'verification_mode': 'verified',
+        },
+    )
+    assert response.status_code == 202
+    exact = await status(narrator.http, exact_id)
+    assert exact['narration_mode'] == 'source_preserved'
+    assert exact['status'] == 'completed'
+    assert exact['verification']['status'] == 'passed'
+    assert narrator.model.calls[-1] == (SCRIPT, 181)
+    assert seen == [SCRIPT]
 
 
 async def test_long_exact_text_and_best_of_n_keeps_wording_order(narrator, monkeypatch):
