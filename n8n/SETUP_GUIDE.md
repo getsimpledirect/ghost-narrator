@@ -1,6 +1,10 @@
-# Ghost Audio Pipeline: n8n Workflow Guide
+# Vinci Narrator with Ghost and n8n
 
 This guide explains how to import and configure the three n8n workflows that power the Ghost audio narration pipeline.
+
+Use this optional stack for existing Ghost publishing integrations. Run `./install.sh --legacy` from the repository root for the original interactive setup. Existing deployments can continue using their `.env`, Compose project name, volumes and upgrade procedure. Standalone installs use a separate Compose project and configuration.
+
+See [automation readiness](../SECURITY.md#automation-readiness) before enabling publish triggers or callbacks.
 
 ## Overview of Workflows
 

@@ -1,4 +1,6 @@
-# Ghost Narrator — Complete Architecture & Setup Guide
+# Vinci Narrator architecture
+
+The [standalone deployment](../tts-service/QUICKSTART.md) starts the TTS engine, Redis and a hardware probe. The Ghost/n8n, rewriting and cloud storage diagrams and setup below describe optional integrations. See the [operations guide](OPERATIONS.md) for the standalone runtime contract.
 
 > **Automated voice-narrated audio from your Ghost CMS articles or any plain text, powered by Qwen3-TTS voice cloning and bundled Qwen3.5 LLM inference (Ollama on CPU/low VRAM, vLLM on mid/high VRAM).**
 
@@ -18,7 +20,7 @@
 10. [VRAM Budget & Resource Planning](#vram-budget--resource-planning)
 11. [Service Startup Sequence](#service-startup-sequence)
 12. [Directory Structure](#directory-structure)
-13. [Step-by-Step Setup](#step-by-step-setup)
+13. [Legacy Ghost integration setup](#legacy-ghost-integration-setup)
 14. [n8n Workflow — Node-by-Node Explanation](#n8n-workflow--node-by-node-explanation)
 15. [Ghost Webhook Configuration](#ghost-webhook-configuration)
 16. [Voice Clone Preparation](#voice-clone-preparation)
@@ -797,7 +799,7 @@ ghost-narrator/
 ├── NOTICE                         # Third-party attribution
 ├── README.md                      # Project overview
 ├── SECURITY.md
-├── install.sh                     # One-command installer (GPU detection, .env setup)
+├── install.sh                     # Standalone installer and legacy entry point
 │
 ├── docs/
 │   └── ARCHITECTURE.md            # This architecture document
@@ -900,7 +902,7 @@ ghost-narrator/
 
 ---
 
-## Step-by-Step Setup
+## Legacy Ghost integration setup
 
 ### Step 1: Clone / Copy Files to Your Machine
 

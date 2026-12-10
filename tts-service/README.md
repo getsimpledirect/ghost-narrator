@@ -1,4 +1,4 @@
-# TTS Service — Studio-Quality Narration API
+# Vinci Narrator TTS service and API
 
 A FastAPI service wrapping **Qwen3-TTS** for high-fidelity voice cloning and professional narration.
 
@@ -18,16 +18,9 @@ This service requires **Python 3.12**. Use Docker (recommended) which handles th
 
 The Dockerfile uses **uv** (by Astral) for blazingly fast and deterministic dependency resolution, completely replacing legacy pip installations.
 
-## Quick Start
+## Quick start
 
-```bash
-# From the ghost-narrator directory
-docker compose up -d
-```
-
-The service will be available at `http://localhost:8020`
-
-See [QUICKSTART.md](./QUICKSTART.md) for detailed setup instructions.
+Use the [standalone quick start](QUICKSTART.md) for a private install and first MP3. Existing Ghost workflows use [the legacy integration guide](../n8n/SETUP_GUIDE.md).
 
 ## Build Troubleshooting
 
@@ -133,6 +126,11 @@ N8N_CALLBACK_URL=http://localhost:5678/webhook/tts-callback
 - **Async processing**: Non-blocking background jobs with status polling
 
 ## API Endpoints
+
+Read the running server's `/openapi.json` for available routes and request fields. Supply `Authorization: Bearer <TTS_API_KEY>` on `/tts/*` and `/voices/*`. Health and readiness are public within the private deployment.
+
+For exact wording, send UTF-8 narration-ready prose with `preserve_source_wording: true`. A version with named-voice and artifact evidence accepts `voice_profile` and `verification_mode: "verified"`. On that API, register the authorized WAV with `POST /voices/upload?name=PROFILE&overwrite=false` (multipart field `file`), then submit, poll and use the MP3 download route recorded in the completed job's artifact metadata. Check the verification verdict and artifact SHA-256 and size. The [CLI reference](../cli/README.md#earlier-server-revisions) covers the compatibility limits of earlier revisions.
+
 
 ### Generate Audio
 

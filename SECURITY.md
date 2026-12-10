@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-We currently support the following versions of Ghost Narrator:
+We currently support the following versions of Vinci Narrator:
 
 | Version | Supported          |
 | ------- | ------------------ |
@@ -13,7 +13,7 @@ We currently support the following versions of Ghost Narrator:
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability within Ghost Narrator, please report it via **GitHub Issues**: https://github.com/getsimpledirect/ghost-narrator/issues
+If you discover a security vulnerability within Vinci Narrator, please report it via **GitHub Issues**: https://github.com/getsimpledirect/ghost-narrator/issues
 
 Please mark the issue as "Security" or email the maintainer directly if it's sensitive.
 
@@ -35,7 +35,9 @@ Please include the following information:
 
 ## Security Best Practices
 
-When deploying Ghost Narrator:
+The standalone Compose file publishes only the API on loopback. Redis is password protected and has no host port. Use Docker Engine 28 or newer for loopback isolation. Extend remote access through an authorized tunnel or private TLS endpoint. Bearer keys grant access to all voices, jobs and artifacts in the deployment. Keep the credential file, Docker access, volumes and backups restricted to authorized operators.
+
+When deploying Vinci Narrator:
 
 1. **Never commit secrets** - Use `.env.example` as a template, never commit `.env`
 2. **Rotate credentials regularly** - Especially n8n encryption keys and API keys
@@ -60,10 +62,10 @@ Starting paid compute, changing firewall/security settings, uploading a personal
 
 ## Architecture Security Model
 
-Ghost Narrator uses a **defense-in-depth** approach with multiple security layers:
+Vinci Narrator uses a **defense-in-depth** approach with multiple security layers:
 
 ### Layer 1: Docker Network Isolation
-The `docker-compose.yml` keeps internal services isolated on `pipeline_net`:
+The legacy Ghost stack in `docker-compose.yml` uses `pipeline_net` and publishes integration ports:
 
 - **TTS Service** (`tts-service`) - Port 8020 published to host for direct API access; protected by API key auth (see Layer 3)
 - **n8n** (`n8n`) - Port 5678 published for webhook receiving and UI access
@@ -77,12 +79,12 @@ For production deployments, restrict access at the firewall level:
 - Block all other inbound access
 
 ### Layer 3: TTS Service API Key Authentication
-The TTS service requires an `Authorization: Bearer <TTS_API_KEY>` header on all synthesis requests. The `install.sh` script auto-generates this key and writes it to `.env`. The n8n workflow is pre-configured to read it from `$env.TTS_API_KEY` and send it with every request.
+The TTS service requires an `Authorization: Bearer <TTS_API_KEY>` header on all synthesis requests. The standalone installer writes `NARRATOR_TTS_API_KEY` to `.env.standalone`. The legacy installer writes `TTS_API_KEY` to `.env`. The n8n workflow is pre-configured to read it from `$env.TTS_API_KEY` and send it with every request.
 
-To rotate the key: generate a new value (`openssl rand -hex 32`), update `TTS_API_KEY` in `.env`, and restart all services (`docker compose restart`).
+To rotate the key: generate a new value (`openssl rand -hex 32`), update `TTS_API_KEY` in `.env`, and recreate services with `docker compose up -d`. For standalone, update `NARRATOR_TTS_API_KEY` in the selected standalone environment file and run `./install.sh` with that same file.
 
 ### Layer 4: Ghost Webhook Signature Verification
-Incoming Ghost webhooks are verified using HMAC-SHA256 with `N8N_GHOST_WEBHOOK_SECRET`. The `install.sh` script auto-generates this secret. Set the same value in Ghost Admin → Settings → Integrations → Webhooks.
+Incoming Ghost webhooks are verified using HMAC-SHA256 with `N8N_GHOST_WEBHOOK_SECRET`. `./install.sh --legacy` generates this secret. Set the same value in Ghost Admin → Settings → Integrations → Webhooks.
 
 ### Layer 5: n8n Authentication
 Users access the pipeline through n8n's built-in owner account authentication, not directly to the TTS service.
@@ -90,7 +92,7 @@ Users access the pipeline through n8n's built-in owner account authentication, n
 ## Scope
 
 This security policy applies to:
-- The Ghost Narrator codebase
+- The Vinci Narrator codebase
 - The TTS Service (Qwen3-TTS integration)
 - n8n workflows
 - Shell scripts and Docker configurations
