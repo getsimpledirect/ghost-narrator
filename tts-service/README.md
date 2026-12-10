@@ -118,8 +118,7 @@ N8N_CALLBACK_URL=http://localhost:5678/webhook/tts-callback
 
 ### Key Features
 
-- **Studio-quality voice cloning**: Zero-shot cloning with expressive prosody
-- **Expressive Narration**: Captures natural breathing and human-like emphasis
+- **Voice cloning**: Synthesis from an authorized reference recording
 - **Automatic chunking**: Handles long texts by splitting at sentence boundaries
 - **GPU acceleration**: Optional CUDA support for faster generation
 - **Flexible storage**: Local, GCS, or S3 backends
@@ -130,7 +129,6 @@ N8N_CALLBACK_URL=http://localhost:5678/webhook/tts-callback
 Read the running server's `/openapi.json` for available routes and request fields. Supply `Authorization: Bearer <TTS_API_KEY>` on `/tts/*` and `/voices/*`. Health and readiness are public within the private deployment.
 
 For exact wording, send UTF-8 narration-ready prose with `preserve_source_wording: true`. A version with named-voice and artifact evidence accepts `voice_profile` and `verification_mode: "verified"`. On that API, register the authorized WAV with `POST /voices/upload?name=PROFILE&overwrite=false` (multipart field `file`), then submit, poll and use the MP3 download route recorded in the completed job's artifact metadata. Check the verification verdict and artifact SHA-256 and size. The [CLI reference](../cli/README.md#earlier-server-revisions) covers the compatibility limits of earlier revisions.
-
 
 ### Generate Audio
 
@@ -147,7 +145,7 @@ Content-Type: application/json
 }
 ```
 
-`preserve_source_wording` defaults to `false`. When true, the service bypasses the narration LLM and sends the supplied plain text directly to synthesis. Use it only after the caller has made tables, links and other non-spoken structures narration-ready. This mode also fails closed when Whisper ASR is unavailable. A retry that passes acoustic checks but still exceeds the transcript WER threshold continues through the remaining response-ladder strategies; the job fails if none is transcript-safe. Loudness-consistency replacements are rechecked the same way, so an acoustic-only retry is never enough. Whisper long-form audio is retried with timestamp generation enabled; a second ASR failure remains unavailable and therefore fails a strict job.
+On earlier servers, `preserve_source_wording` defaults to `false`. A compatible standalone server defaults to source-preserving generation and keeps the legacy Ghost rewrite behavior for its existing callers. When `preserve_source_wording` is true, the service bypasses the narration LLM and sends the supplied plain text directly to synthesis. Use it only after the caller has made tables, links and other non-spoken structures narration-ready. This mode also fails closed when Whisper ASR is unavailable. A retry that passes acoustic checks but still exceeds the transcript WER threshold continues through the remaining response-ladder strategies; the job fails if none is transcript-safe. Loudness-consistency replacements are rechecked the same way, so an acoustic-only retry is never enough. Whisper long-form audio is retried with timestamp generation enabled; a second ASR failure remains unavailable and therefore fails a strict job.
 
 ### Check Status
 
@@ -274,29 +272,13 @@ ffprobe -v quiet -show_entries stream=codec_name,sample_rate,channels \
 
 ### Performance Tuning
 
-#### CPU mode (application support; custom compatible image/runtime required)
-- Safe for all systems
-- **Parallel Processing**: Synthesizes multiple chunks simultaneously
-- Generation time:
-  - Sequential (1 worker): ~3-5 minutes per 2000-word article
-  - Parallel (4 workers): ~50-60 seconds per 2000-word article
-  - Parallel (8 workers): ~30-40 seconds per 2000-word article
-- Memory: ~800 MB - 1.2 GB RAM (optimized with streaming concatenation)
-- Recommended for: Most deployments, shared GPU systems
+#### CPU mode
 
-**Optimize CPU Performance:**
-```bash
-# Quad-core CPU
-MAX_WORKERS=4
+The application includes parallel chunk synthesis and a `MAX_WORKERS` setting for CPU mode. Qualify a compatible image and measure synthesis wall time and peak host memory at the intended worker count.
 
-# Octa-core CPU
-MAX_WORKERS=8
-```
+#### GPU mode
 
-#### GPU Mode (CUDA)
-- Requires NVIDIA GPU with 4+ GB VRAM
-- Generation time: ~20-40 seconds per 2000-word article
-- Memory: ~3 GB VRAM + 6 GB RAM
+The maintained service image uses CUDA. Select a GPU with enough measured VRAM and test the image, quality settings and workload on the intended host. See the [quick start](QUICKSTART.md#start-an-isolated-server).
 
 ## Redis Job Persistence
 
@@ -363,24 +345,9 @@ The `/health` endpoint shows storage status:
 - Large files → Streaming concatenation
 - Small files → Standard concatenation (faster)
 
-### Performance Benchmarks
+### Performance benchmarks
 
-**Typical 2000-word Article:**
-
-| Configuration | Time | Improvement |
-|--------------|------|-------------|
-| CPU (1 worker) | 180s | Baseline |
-| CPU (4 workers) | 50s | **72% faster** |
-| CPU (8 workers) | 30s | **83% faster** |
-| CUDA | 23s | 87% faster |
-
-**Memory Usage:**
-
-| Scenario | Memory | Notes |
-|----------|--------|-------|
-| 2000 words | 800 MB | Standard |
-| 5000 words | 1.1 GB | Streaming enabled |
-| 10000 words | 1.8 GB | Previously OOM |
+The November 2026 Founder Reality trial ran a 2,717-word job on one L4 in about 2 hours 10 minutes. A clean image build and model setup consumed about 61 GB in that trial. Best-of-N synthesis, transcript checks and segment recovery make timing sensitive to model, text and quality settings. Measure wall time, VRAM, host RAM, output size and recovery on the selected deployment.
 
 ## Troubleshooting
 

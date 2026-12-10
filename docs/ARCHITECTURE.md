@@ -2,7 +2,7 @@
 
 The [standalone deployment](../tts-service/QUICKSTART.md) starts the TTS engine, Redis and a hardware probe. The Ghost/n8n, rewriting and cloud storage diagrams and setup below describe optional integrations. See the [operations guide](OPERATIONS.md) for the standalone runtime contract.
 
-> **Automated voice-narrated audio from your Ghost CMS articles or any plain text, powered by Qwen3-TTS voice cloning and bundled Qwen3.5 LLM inference (Ollama on CPU/low VRAM, vLLM on mid/high VRAM).**
+Vinci Narrator uses Qwen3-TTS to generate MP3s from text and an authorized reference voice.
 
 ---
 
@@ -33,7 +33,7 @@ The [standalone deployment](../tts-service/QUICKSTART.md) starts the TTS engine,
 
 ## What This Pipeline Does
 
-Ghost Narrator has two operating modes:
+Vinci Narrator supports standalone requests and optional Ghost publishing workflows.
 
 ### Mode 1: Ghost CMS Auto-Narration
 Every time you publish a post on your [Ghost](https://ghost.org/) website, the pipeline automatically:
@@ -43,8 +43,8 @@ Every time you publish a post on your [Ghost](https://ghost.org/) website, the p
 3. **Submits** the raw article text to the TTS service
 4. **Narrates** — the TTS service rewrites the article into podcast-style narration using **Qwen3.5** (via Ollama on cpu/low VRAM, or vLLM on mid/high VRAM)
 5. **Synthesises** audio using **Qwen3-TTS** with your **cloned voice** (from your reference sample)
-   - **CPU Mode**: Parallel synthesis with configurable workers (default: 4 workers, ~50-60s for 2000 words)
-   - **GPU Mode**: Sequential synthesis (~20-30s for 2000 words)
+   - **CPU mode** supports parallel synthesis with configurable workers.
+   - **GPU mode** uses the CUDA synthesis path.
 6. **Uploads** the MP3 to your configured **storage backend** (local, GCS, or S3) at a predictable path
 7. **Embeds** an HTML5 audio player back into the Ghost post (optional)
 
@@ -151,7 +151,7 @@ Ghost Narrator auto-detects your hardware at startup and selects the optimal TTS
 | Tier | VRAM | TTS Model | LLM | Output Quality | Features |
 |---|---|---|---|---|---|
 | CPU only | None | Qwen3-TTS-0.6B | qwen3.5:2b | 192kbps, 48kHz | Application tier; requires a compatible image and benchmark |
-| Low | <12 GB | Qwen3-TTS-0.6B (fp32) | qwen3.5:4b (Ollama) | 192kbps, 48kHz | Compatible with all CUDA GPUs incl. older hardware |
+| Low | <12 GB | Qwen3-TTS-0.6B (fp32) | qwen3.5:4b (Ollama) | 192kbps, 48kHz | Validate support and memory fit on the selected GPU |
 | Mid | 12–18 GB | Qwen3-TTS-1.7B (fp16) | Qwen3.5-4B (vLLM fp8, 8K ctx) | 256kbps, 48kHz | RTX 3080 12GB+ / A10G, 70-word studio segments, best-of-3 per segment, response ladder, DeepFilterNet enhancement |
 | **High** | **18+ GB** | **Qwen3-TTS-1.7B (bf16)** | **Qwen/Qwen3.5-9B (vLLM fp8, 64K ctx)** | **320kbps, 48kHz, −14 LUFS** | **60-word studio segments, best-of-3 per segment, response ladder, DeepFilterNet enhancement, loudness consistency, LLM completeness, voice pre-caching** |
 
@@ -210,22 +210,9 @@ The TTS service uses a **modern uv-based Dockerfile** for deterministic and ligh
 - Integrates comprehensive health checks validating critical library imports (PyTorch, librosa).
 - Total build time: 2-5 minutes (first build), <30 seconds (cached)
 
-### Resource Requirements
+### Resource requirements
 
-**Minimum for Build:**
-- **RAM**: 8GB allocated to Docker Desktop
-- **Disk Space**: 100GB worker disk recommended for a clean CUDA build; the November 2026 L4 trial used about 61GB after image build and model setup
-- **Network**: Stable connection (~3GB download for models + packages)
-- **Time**: 2-5 minutes first build, model download can add 2-3 minutes
-
-**Runtime Resources (per docker-compose.yml):**
-- **CPU Mode (Recommended)**: 1GB RAM, 4 CPU cores per worker
-  - Parallel synthesis with configurable MAX_WORKERS
-  - Default: 4 workers = ~50-60s for 2000-word article
-  - Memory-efficient streaming concatenation for large files
-- **GPU Mode**: 3GB VRAM, 6GB RAM
-  - Sequential synthesis
-  - ~20-30s for 2000-word article
+Plan disk for CUDA image layers, model cache, output and temporary synthesis files. The November 2026 L4 trial used about 61 GB after image build and model setup. The [standalone quick start](../tts-service/QUICKSTART.md) recommends budget for a first qualification. Measure startup, peak host RAM, VRAM and disk on the intended host and image.
 
 ### Service Startup
 
@@ -718,7 +705,7 @@ This is the most critical concern. Here's the breakdown by hardware tier:
 | Tier | VRAM | Components | Total VRAM | Total RAM | Notes |
 |---|---|---|---|---|---|
 | CPU only | 0 GB | Ollama (CPU) + TTS (CPU) + n8n + Redis | 0 GB | ~4 GB | Any machine with 4+ cores |
-| Low (4–12 GB) | 4–12 GB | Ollama (GPU) + TTS-0.6B fp32 (GPU) + n8n + Redis | ~4–6 GB | ~6 GB | All CUDA GPUs; fp32 avoids fp16 overflow on older hardware |
+| Low (4–12 GB) | 4–12 GB | Ollama (GPU) + TTS-0.6B fp32 (GPU) + n8n + Redis | ~4–6 GB | ~6 GB | Validate fp32 runtime and memory fit on the selected GPU |
 | Mid (12–18 GB) | 12–18 GB | vLLM (GPU) + TTS-1.7B fp16 (GPU) + n8n + Redis | ~10–14 GB | ~8 GB | RTX 3080 12GB+ / A10G |
 | High (18+ GB) | 18+ GB | vLLM (GPU) + TTS-1.7B bf16 (GPU) + n8n + Redis | ~15–20 GB | ~10 GB | A100 / RTX 4090 / L4 |
 
@@ -732,12 +719,12 @@ This is the most critical concern. Here's the breakdown by hardware tier:
 | Ollama (qwen3.5:2b Q4_K_M, CPU) | 0 GB | ~1.7 GB | CPU_ONLY LLM |
 | Qwen3-TTS-1.7B bf16 (GPU) | ~5.1 GB | ~6 GB | HIGH_VRAM — Tensor Core speedup with fp32-equivalent exponent range |
 | Qwen3-TTS-1.7B fp16 (GPU) | ~5.1 GB | ~6 GB | MID_VRAM TTS model |
-| Qwen3-TTS-0.6B fp32 (GPU) | ~1.2 GB | ~3 GB | LOW_VRAM tier — fp32 for stability on all CUDA GPUs |
+| Qwen3-TTS-0.6B fp32 (GPU) | ~1.2 GB | ~3 GB | LOW_VRAM tier uses fp32 |
 | Qwen3-TTS (CPU mode) | 0 GB VRAM | ~1 GB | **Recommended for most setups** |
 | Redis | 0 GB VRAM | ~50 MB | Persistent job storage |
 | n8n | 0 GB VRAM | up to 2 GB | Workflow orchestration (2 GB container limit) |
 
-**Recommendation:** For most setups, run TTS on CPU with `MAX_WORKERS=4` and Ollama on GPU. This gives fast LLM inference while keeping TTS stable and memory-efficient.
+These figures describe the earlier combined LLM and TTS stack. Measure memory on the intended GPU and image. For standalone, follow the [current service guidance](OPERATIONS.md#install-and-manage-the-private-stack).
 
 **RAM budget (CPU TTS mode):**
 - Ollama: ~2 GB (GPU) or ~4 GB (CPU)
@@ -1476,25 +1463,6 @@ The script will list every post that would be queued, then exit without triggeri
 
 ---
 
-## Cost Analysis
+## Cost analysis
 
-| Component | Cost | Notes |
-|---|---|---|
-| Compute | Existing | Your machine or VM |
-| n8n | $0 | Open source, runs in Docker |
-| Qwen3-TTS | $0 | Open source, runs locally |
-| Ollama + Qwen3.5 (cpu/low VRAM) | $0 | Bundled, runs locally |
-| vLLM + Qwen3.5 (mid/high VRAM) | $0 | Bundled, runs locally |
-| Storage (local) | $0 | Files on disk |
-| Storage (GCS) | ~$0.02/GB/month | 1000 articles × 5MB avg = 5GB = $0.10/month |
-| Storage (S3) | ~$0.023/GB/month | Similar to GCS |
-| Egress | ~$0.08/GB | Pay for bandwidth when people listen |
-| Redis | $0 | Open source, runs in Docker |
-| **Total new monthly cost** | **~$0–$2.00** | Depends on storage backend and traffic |
-
-Compare to alternatives:
-- ElevenLabs: ~$5–22/month, no voice persistence, limited minutes
-- Google Cloud TTS: ~$4 per 1 million characters, no voice cloning
-- AWS Polly: similar to Google Cloud TTS
-
-**Your marginal cost per article is essentially $0** — the compute is your own hardware.
+Self-hosted costs depend on the actual GPU allocation, host, storage, network and workload. Rewriting and cloud storage affect the optional integration budget. Use observed runtime and storage on your approved deployment to estimate costs.
