@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hashlib
 import json
 import math
@@ -12,7 +13,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import httpx
 
@@ -219,8 +220,8 @@ def read_source(args: argparse.Namespace) -> str:
     return content
 
 
-def voice_list(api: API) -> dict[str, Any]:
-    body = api.object("GET", "voices")
+async def voice_list(api: API) -> dict[str, Any]:
+    body = await api.object("GET", "voices")
     profiles = body.get("profiles")
     if not isinstance(profiles, list) or any(
         not isinstance(item, str) or not VALID_PROFILE.fullmatch(item)
@@ -230,7 +231,7 @@ def voice_list(api: API) -> dict[str, Any]:
     return {"profiles": profiles, "count": len(profiles)}
 
 
-def upload(
+async def upload(
     api: API,
     schema: dict[str, Any],
     name: str,
@@ -243,12 +244,12 @@ def upload(
     params = {"name": name}
     if advertised_parameter(schema, "/voices/upload", "post", "overwrite"):
         params["overwrite"] = "false"
-    elif not temporary and name in voice_list(api)["profiles"]:
+    elif not temporary and name in (await voice_list(api))["profiles"]:
         raise NarratorError(2, "That voice exists. Choose a new profile name.")
     try:
         with sample.open("rb") as recording:
             # Multipart filenames can reach server logs. Use a fixed basename.
-            response = api.object(
+            response = await api.object(
                 "POST",
                 "voices/upload",
                 params=params,
@@ -366,13 +367,13 @@ def require_completion(result: dict[str, Any], required: bool) -> None:
         )
 
 
-def wait(
+async def wait(
     api: API, job_id: str, timeout: float, interval: float, required: bool
 ) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     previous = None
     while True:
-        result = status_result(api.status(job_id, deadline), job_id)
+        result = status_result(await api.status(job_id, deadline), job_id)
         budget(deadline, interval)
         if result["status"] not in ACTIVE:
             require_completion(result, required)
@@ -380,7 +381,7 @@ def wait(
         if result["status"] != previous:
             previous = result["status"]
             print(f"Job {job_id} is {previous}.", file=sys.stderr)
-        time.sleep(budget(deadline, interval))
+        await asyncio.sleep(budget(deadline, interval))
 
 
 def check_destination(output: Path) -> None:
@@ -390,7 +391,32 @@ def check_destination(output: Path) -> None:
         raise NarratorError(9, "The output path already exists. Choose a new MP3 path.")
 
 
-def download(
+async def stream_audio(
+    api: API, path: str, stream: BinaryIO, expected_size: int | None
+) -> tuple[int, str]:
+    digest = hashlib.sha256()
+    size = 0
+    async with api.client.stream(
+        "GET", path, headers=api.headers(), timeout=api.request_timeout
+    ) as response:
+        check_http(response)
+        media_type = response.headers.get("content-type", "").split(";")[0].strip()
+        if media_type.lower() != "audio/mpeg":
+            raise NarratorError(
+                8, "The download response is missing the MP3 content type."
+            )
+        async for chunk in response.aiter_bytes():
+            size += len(chunk)
+            if expected_size is not None and size > expected_size:
+                raise NarratorError(
+                    7, "The download exceeds the reported artifact size."
+                )
+            digest.update(chunk)
+            stream.write(chunk)
+    return size, digest.hexdigest()
+
+
+async def download(
     api: API, result: dict[str, Any], output: Path, required: bool
 ) -> dict[str, Any]:
     require_completion(result, required)
@@ -403,45 +429,24 @@ def download(
         )
     path = proof["download_url"][1:] if proof else f"tts/download/{job_id}"
     staging: Path | None = None
-    digest = hashlib.sha256()
-    size = 0
-    deadline = time.monotonic() + api.request_timeout
     try:
-        with api.client.stream(
-            "GET", path, headers=api.headers(), timeout=api.request_timeout
-        ) as response:
-            check_http(response)
-            if (
-                response.headers.get("content-type", "").split(";")[0].strip().lower()
-                != "audio/mpeg"
-            ):
-                raise NarratorError(
-                    8, "The download response is missing the MP3 content type."
-                )
-            with tempfile.NamedTemporaryFile(
-                dir=output.parent, prefix=".narrator-", delete=False
-            ) as stream:
-                staging = Path(stream.name)
-                for chunk in response.iter_bytes(chunk_size=64 * 1024):
-                    budget(deadline, api.request_timeout)
-                    size += len(chunk)
-                    if proof and size > proof["size_bytes"]:
-                        raise NarratorError(
-                            7, "The download exceeds the reported artifact size."
-                        )
-                    digest.update(chunk)
-                    stream.write(chunk)
+        with tempfile.NamedTemporaryFile(
+            dir=output.parent, prefix=".narrator-", delete=False
+        ) as stream:
+            staging = Path(stream.name)
+            size, checksum = await asyncio.wait_for(
+                stream_audio(api, path, stream, proof["size_bytes"] if proof else None),
+                timeout=api.request_timeout,
+            )
         if size == 0:
             raise NarratorError(8, "The MP3 download was empty.")
-        checksum = digest.hexdigest()
         if proof and (size != proof["size_bytes"] or checksum != proof["sha256"]):
             raise NarratorError(
                 7, "The download does not match the reported artifact size or SHA-256."
             )
-        budget(deadline, api.request_timeout)
         # Publish checked bytes atomically and refuse to overwrite an existing file.
         os.link(staging, output)
-    except httpx.TimeoutException:
+    except (asyncio.TimeoutError, httpx.TimeoutException):
         raise NarratorError(
             5, "The download timed out. Retry jobs download for this job."
         ) from None
@@ -465,7 +470,7 @@ def download(
     }
 
 
-def generate(api: API, args: argparse.Namespace) -> dict[str, Any]:
+async def generate(api: API, args: argparse.Namespace) -> dict[str, Any]:
     if args.submit_only == (args.output is not None):
         raise NarratorError(
             2, "Supply --output for blocking generation or --async for a receipt."
@@ -482,7 +487,7 @@ def generate(api: API, args: argparse.Namespace) -> dict[str, Any]:
         else "narrator-tmp-" + uuid.uuid4().hex
     )
     api.headers()
-    schema = api.openapi()
+    schema = await api.openapi()
     modern = has_verified_api(schema)
     if not modern and (
         profile != "default" or args.require_verification or args.job_id is not None
@@ -500,7 +505,7 @@ def generate(api: API, args: argparse.Namespace) -> dict[str, Any]:
     try:
         reference_id = None
         if args.voice_sample is not None:
-            reference_id = upload(
+            reference_id = await upload(
                 api, schema, profile, args.voice_sample, temporary=True
             )
         payload = {
@@ -511,7 +516,7 @@ def generate(api: API, args: argparse.Namespace) -> dict[str, Any]:
         }
         if modern:
             payload["verification_mode"] = "verified"
-        response = api.object("POST", "tts/generate", json=payload)
+        response = await api.object("POST", "tts/generate", json=payload)
         state = job_status(response, job_id)
         if state in FAILED:
             raise NarratorError(
@@ -533,7 +538,7 @@ def generate(api: API, args: argparse.Namespace) -> dict[str, Any]:
         print(
             f"Service accepted job {job_id} using profile {profile}.", file=sys.stderr
         )
-        result = wait(
+        result = await wait(
             api,
             job_id,
             args.timeout,
@@ -553,8 +558,10 @@ def generate(api: API, args: argparse.Namespace) -> dict[str, Any]:
                 7,
                 "The completed job evidence does not match the submitted input or voice.",
             )
-        return download(api, result, args.output, modern or args.require_verification)
-    except KeyboardInterrupt:
+        return await download(
+            api, result, args.output, modern or args.require_verification
+        )
+    except (asyncio.CancelledError, KeyboardInterrupt):
         raise NarratorError(
             130,
             "Interrupted. Check the job and voice profile before retrying.",
@@ -567,9 +574,9 @@ def generate(api: API, args: argparse.Namespace) -> dict[str, Any]:
         raise
 
 
-def perform(api: API, args: argparse.Namespace) -> dict[str, Any]:
+async def perform(api: API, args: argparse.Namespace) -> dict[str, Any]:
     if args.command == "health":
-        health = api.object("GET", "health/ready", private=False, accepted=(503,))
+        health = await api.object("GET", "health/ready", private=False, accepted=(503,))
         if type(health.get("ready")) is not bool:
             raise NarratorError(
                 8, "The service returned an invalid readiness response."
@@ -585,20 +592,20 @@ def perform(api: API, args: argparse.Namespace) -> dict[str, Any]:
             )
         return result
     if args.command == "generate":
-        return generate(api, args)
+        return await generate(api, args)
     if args.command == "voices":
         if args.operation == "list":
-            return voice_list(api)
+            return await voice_list(api)
         name = validate_profile(args.profile, named_only=True)
         if args.operation == "add":
             api.headers()
-            identity = upload(api, api.openapi(), name, args.sample)
+            identity = await upload(api, await api.openapi(), name, args.sample)
             return {
                 "profile": name,
                 "status": "created",
                 **({"voice_reference_id": identity} if identity is not None else {}),
             }
-        response = api.object("DELETE", f"voices/{name}")
+        response = await api.object("DELETE", f"voices/{name}")
         if response.get("profile") != name or response.get("status") != "deleted":
             raise NarratorError(8, "The service did not confirm voice removal.")
         return {"profile": name, "status": "deleted"}
@@ -606,19 +613,19 @@ def perform(api: API, args: argparse.Namespace) -> dict[str, Any]:
     job_id = validate_id(args.job_id)
     try:
         if args.operation == "wait":
-            return wait(
+            return await wait(
                 api, job_id, args.timeout, args.poll_interval, args.require_verification
             )
         if args.operation == "cancel":
             api.headers()
             if not advertised_parameter(
-                api.openapi(), "/tts/{job_id}", "delete", "cancel_only"
+                await api.openapi(), "/tts/{job_id}", "delete", "cancel_only"
             ):
                 raise NarratorError(
                     8,
                     "This service revision does not advertise non-destructive cancellation.",
                 )
-            response = api.object(
+            response = await api.object(
                 "DELETE", f"tts/{job_id}", params={"cancel_only": "true"}
             )
             if job_status(response, job_id) != "cancelled":
@@ -626,9 +633,9 @@ def perform(api: API, args: argparse.Namespace) -> dict[str, Any]:
                     8, "The service did not confirm cancellation. Check the job status."
                 )
             return {"job_id": job_id, "status": "cancelled"}
-        result = status_result(api.status(job_id), job_id)
+        result = status_result(await api.status(job_id), job_id)
         if args.operation == "download":
-            return download(api, result, args.output, args.require_verification)
+            return await download(api, result, args.output, args.require_verification)
         if result["status"] in FAILED:
             raise NarratorError(6, "The job failed or was cancelled.", **result)
         return result
@@ -654,8 +661,21 @@ def get_token(args: argparse.Namespace) -> str:
     return token
 
 
+async def run_command(
+    args: argparse.Namespace, endpoint: str, transport: httpx.AsyncBaseTransport | None
+) -> dict[str, Any]:
+    async with httpx.AsyncClient(
+        base_url=url(endpoint),
+        transport=transport,
+        follow_redirects=False,
+        trust_env=False,
+    ) as http:
+        api = API(http, get_token(args), getattr(args, "request_timeout", 30))
+        return await perform(api, args)
+
+
 def main(
-    argv: list[str] | None = None, *, transport: httpx.BaseTransport | None = None
+    argv: list[str] | None = None, *, transport: httpx.AsyncBaseTransport | None = None
 ) -> int:
     argv = sys.argv[1:] if argv is None else argv
     json_mode = "--json" in argv
@@ -664,15 +684,7 @@ def main(
         endpoint = getattr(
             args, "endpoint", os.getenv("VINCI_NARRATOR_URL", DEFAULT_ENDPOINT)
         )
-        with httpx.Client(
-            base_url=url(endpoint),
-            transport=transport,
-            follow_redirects=False,
-            trust_env=False,
-        ) as http:
-            result = perform(
-                API(http, get_token(args), getattr(args, "request_timeout", 30)), args
-            )
+        result = asyncio.run(run_command(args, endpoint, transport))
     except httpx.InvalidURL:
         error = NarratorError(2, "Use a valid service endpoint.")
     except KeyboardInterrupt:

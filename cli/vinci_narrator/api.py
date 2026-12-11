@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import re
 import time
@@ -108,7 +109,7 @@ def job_status(body: dict[str, Any], job_id: str) -> str:
 
 class API:
     def __init__(
-        self, client: httpx.Client, token: str, request_timeout: float
+        self, client: httpx.AsyncClient, token: str, request_timeout: float
     ) -> None:
         self.client = client
         self.token = token
@@ -119,7 +120,7 @@ class API:
             raise NarratorError(3, "Set VINCI_NARRATOR_API_KEY or --api-key-file.")
         return {"Authorization": f"Bearer {self.token}"}
 
-    def request(
+    async def request(
         self,
         method: str,
         path: str,
@@ -133,14 +134,14 @@ class API:
         attempts = 3 if method == "GET" else 1
         for attempt in range(attempts):
             try:
-                response = self.client.request(
-                    method,
-                    path,
-                    headers=headers,
-                    timeout=budget(deadline, self.request_timeout),
-                    **kwargs,
+                timeout = budget(deadline, self.request_timeout)
+                response = await asyncio.wait_for(
+                    self.client.request(
+                        method, path, headers=headers, timeout=timeout, **kwargs
+                    ),
+                    timeout=timeout,
                 )
-            except httpx.TimeoutException:
+            except (asyncio.TimeoutError, httpx.TimeoutException):
                 if attempt == attempts - 1:
                     raise NarratorError(
                         5, "The service request timed out. Check before retrying."
@@ -161,20 +162,22 @@ class API:
                 }:
                     check_http(response)
                     return response
-            time.sleep(budget(deadline, 0.25 * (2**attempt)))
+            await asyncio.sleep(budget(deadline, 0.25 * (2**attempt)))
         raise AssertionError("request did not finish")
 
-    def object(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
-        return json_object(self.request(method, path, **kwargs))
+    async def object(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        return json_object(await self.request(method, path, **kwargs))
 
-    def openapi(self) -> dict[str, Any]:
-        schema = self.object("GET", "openapi.json", private=False)
+    async def openapi(self) -> dict[str, Any]:
+        schema = await self.object("GET", "openapi.json", private=False)
         if not isinstance(schema.get("paths"), dict):
             raise NarratorError(8, "The service did not publish its OpenAPI paths.")
         return schema
 
-    def status(self, job_id: str, deadline: float | None = None) -> dict[str, Any]:
-        body = self.object("GET", f"tts/status/{job_id}", deadline=deadline)
+    async def status(
+        self, job_id: str, deadline: float | None = None
+    ) -> dict[str, Any]:
+        body = await self.object("GET", f"tts/status/{job_id}", deadline=deadline)
         job_status(body, job_id)
         return body
 

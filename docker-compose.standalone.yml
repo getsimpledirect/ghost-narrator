@@ -84,7 +84,8 @@ services:
         - -c
         - >-
           import json, sys, urllib.request;
-          health = json.load(urllib.request.urlopen('http://127.0.0.1:8020/health', timeout=4));
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}));
+          health = json.load(opener.open('http://127.0.0.1:8020/health', timeout=4));
           import os, redis;
           online = redis.Redis.from_url(os.environ['REDIS_URL'], socket_connect_timeout=2, socket_timeout=2).ping();
           sys.exit(0 if health.get('model_loaded') is True and health.get('job_store') == 'redis' and online else 1)

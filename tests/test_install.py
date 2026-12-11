@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import re
@@ -5,7 +6,11 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
+import urllib.request
+import urllib.response
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -253,3 +258,38 @@ def test_legacy_compose_preserves_profiles_volumes_and_callback(
         == "http://n8n:5678/webhook/tts-callback"
     )
     assert {"n8n_data", "redis_data", "tts_output"}.issubset(config["volumes"])
+
+
+def test_standalone_loopback_health_bypasses_inherited_proxy(
+    compose, tmp_path, monkeypatch
+):
+    env_file = tmp_path / ".env.standalone"
+    assert run_install("--configure-only", "--env-file", env_file).returncode == 0
+    config = compose_config(compose, env_file, "-f", "docker-compose.standalone.yml")
+    check = config["services"]["tts-service"]["healthcheck"]["test"][-1]
+
+    monkeypatch.setenv("http_proxy", "http://proxy.invalid:8123")
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.setenv("REDIS_URL", "redis://redis:6379/0")
+    monkeypatch.setitem(
+        sys.modules,
+        "redis",
+        SimpleNamespace(
+            Redis=SimpleNamespace(
+                from_url=lambda *args, **kwargs: SimpleNamespace(ping=lambda: True)
+            )
+        ),
+    )
+
+    def open_response(handler, request):
+        assert request.host == "127.0.0.1:8020"
+        body = io.BytesIO(b'{"model_loaded":true,"job_store":"redis"}')
+        response = urllib.response.addinfourl(body, {}, request.full_url, 200)
+        response.msg = "OK"
+        return response
+
+    monkeypatch.setattr(urllib.request.HTTPHandler, "http_open", open_response)
+    with pytest.raises(SystemExit) as result:
+        exec(compile(check, "standalone-healthcheck", "exec"), {})
+    assert result.value.code == 0

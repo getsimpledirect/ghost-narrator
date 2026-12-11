@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import io
 import json
@@ -562,8 +563,7 @@ def test_cancel_only_cannot_delete_a_completed_job(cli, completed):
         assert rc == 0 and result["status"] == "cancelled"
 
 
-def test_status_retries_are_bounded_and_returns_progress(cli, monkeypatch):
-    monkeypatch.setattr("vinci_narrator.api.time.sleep", lambda _: None)
+def test_status_retries_are_bounded_and_returns_progress(cli):
     calls = 0
 
     def handle(request):
@@ -592,3 +592,66 @@ def test_status_retries_are_bounded_and_returns_progress(cli, monkeypatch):
         "segments_completed": 1,
         "segments_total": 3,
     }
+
+
+class DripStream(httpx.AsyncByteStream):
+    def __init__(self, body):
+        self.body = body
+        self.emitted = 0
+        self.closed = False
+
+    async def __aiter__(self):
+        for value in self.body:
+            await asyncio.sleep(0.01)
+            self.emitted += 1
+            yield bytes([value])
+
+    async def aclose(self):
+        self.closed = True
+
+
+def test_wait_deadline_cancels_a_progressing_status_response(cli):
+    body = json.dumps({"job_id": DEFAULT_ID, "status": "completed"}).encode()
+    stream = DripStream(body)
+
+    def handle(request):
+        return httpx.Response(200, stream=stream)
+
+    rc, result, _ = cli(["jobs", "wait", DEFAULT_ID, "--timeout", "0.08"], handle)
+
+    assert rc == 5 and result["job_id"] == DEFAULT_ID
+    assert 0 < stream.emitted < len(body)
+    assert stream.closed
+
+
+def test_download_deadline_removes_a_partial_output(cli, tmp_path):
+    body = b"x" * 100
+    stream = DripStream(body)
+    output = tmp_path / "voice.mp3"
+
+    def handle(request):
+        if request.url.path.startswith("/tts/status/"):
+            status = evidence()
+            status["artifact"]["size_bytes"] = len(body)
+            status["artifact"]["sha256"] = hashlib.sha256(body).hexdigest()
+            return httpx.Response(200, json=status)
+        return httpx.Response(
+            200, headers={"Content-Type": "audio/mpeg"}, stream=stream
+        )
+
+    rc, result, _ = cli(
+        [
+            "jobs",
+            "download",
+            DEFAULT_ID,
+            "--output",
+            str(output),
+            "--request-timeout",
+            "0.08",
+        ],
+        handle,
+    )
+
+    assert rc == 5 and result["job_id"] == DEFAULT_ID
+    assert 0 < stream.emitted < len(body)
+    assert stream.closed and list(tmp_path.iterdir()) == []

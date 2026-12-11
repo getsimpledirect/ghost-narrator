@@ -5,9 +5,9 @@ Install from this checkout with `python -m pip install ./cli`. The package requi
 ## Connection
 
 - `VINCI_NARRATOR_URL` defaults to `http://127.0.0.1:8020`. Use `--endpoint` to override it per invocation. Private HTTPS or loopback HTTP are supported.
-- Inject the deployment's bearer key through `VINCI_NARRATOR_API_KEY` or use `--api-key-file /path/to/key` with a protected file containing the key on one line. An explicit file takes precedence. Health uses the public readiness endpoint and sends no key.
+- Inject the deployment's bearer key through `VINCI_NARRATOR_API_KEY` or use `--api-key-file /path/to/key` with a protected file containing the key on one line. An explicit file takes precedence. Health uses the model readiness endpoint and sends no key. Standalone Compose also checks Redis.
 - Over an authorized SSH connection, use `ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:18020:127.0.0.1:8020 USER@HOST` and set `VINCI_NARRATOR_URL=http://127.0.0.1:18020`. Obtain the approved host identity, route and key from the service owner.
-- `--request-timeout SECONDS` defaults to 30. Status and other read-only JSON requests retry at most twice on transient failures. Mutations and artifact streams make one attempt. Use `jobs status` after an uncertain submission and `jobs download` after a failed download.
+- `--request-timeout SECONDS` defaults to 30 per attempt, including the response body. Status and other read-only JSON requests retry at most twice on transient failures. Mutations and artifact streams make one attempt. Use `jobs status` after an uncertain submission and `jobs download` after a failed download.
 
 ## Commands
 
