@@ -2,7 +2,7 @@
 
 Vinci Narrator is an open-source, agent-friendly speech generation service. Provide an authorized voice recording and text, and receive an audio file using infrastructure you control.
 
-Built by SimpleDirect for employees, developers and coding agents. The API and CLI submit speech jobs, track progress and retrieve private MP3s. The existing Qwen3-TTS synthesis engine runs on your server.
+Built by SimpleDirect for employees, developers and coding agents. The API and CLI submit speech jobs, track progress and retrieve private MP3s. The existing Qwen3-TTS synthesis engine runs on your server. Your host, storage, and networking can still incur costs.
 
 ## Start the service
 
