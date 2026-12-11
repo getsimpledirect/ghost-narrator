@@ -42,7 +42,7 @@ from app.core import tts_engine
 from app.domains import enhancement
 from app.domains.job import store, tts_job
 from app.domains.storage.local import LocalStorageBackend
-from app.domains.synthesis import quality_check, service
+from app.domains.synthesis import quality_check, scorer, service
 from app.domains.voices.registry import get_voice_registry
 
 SCRIPT = '## Qwen3-TTS\n\nDr. Ada Ng earned US$1,024.50 on 2031-04-07. H2O powers the S3 API.'
@@ -128,6 +128,7 @@ async def narrator(tmp_path, monkeypatch):
     monkeypatch.setattr(quality_check, '_estimate_median_f0', pitch)
     monkeypatch.setattr(quality_check, '_chunk_passes_acoustic_gate', lambda *_: (True, ''))
     monkeypatch.setattr(quality_check, '_transcribe_wav', lambda _: SCRIPT)
+    monkeypatch.setattr(scorer, '_transcribe_wav', lambda path: quality_check._transcribe_wav(path))
     monkeypatch.setattr(quality_check, '_detect_mid_phrase_drops', lambda *_: [])
     monkeypatch.setattr(tts_job, 'ENGINE_CONFIG', SimpleNamespace(best_of_n=2))
 
