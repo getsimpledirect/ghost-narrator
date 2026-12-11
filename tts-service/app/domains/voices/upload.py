@@ -25,13 +25,20 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import subprocess
+from fractions import Fraction
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import BinaryIO
 
 from app.core.exceptions import TTSEngineError
-from app.domains.voices.provenance import ReferenceProvenance, write_reference_provenance
+from app.domains.voices.provenance import (
+    ReferenceProvenance,
+    read_reference_provenance,
+    write_reference_provenance,
+)
 from app.domains.voices.registry import reference_fingerprint
 from app.domains.voices.validate import validate_reference_wav
 
@@ -46,17 +53,21 @@ _NORMALIZED_SAMPLE_RATE = 24000
 _DECODER_TIMEOUT_SECONDS = 20
 
 
+def _validate_wav_source(source: Path | BinaryIO) -> None:
+    # Preserve the existing WAV sample-rate requirement before resampling.
+    import soundfile as sf
+
+    try:
+        info = sf.info(source)
+    except (OSError, RuntimeError) as exc:
+        raise TTSEngineError('Cannot read WAV reference') from exc
+    if info.format not in ('WAV', 'WAVEX', 'RF64') or info.samplerate < _MIN_WAV_SAMPLE_RATE:
+        raise TTSEngineError('WAV references require at least a 16 kHz sample rate')
+
+
 def _normalize(source: Path, dest: Path, source_format: str) -> None:
     if source_format == 'wav':
-        # Preserve the existing WAV sample-rate requirement before resampling.
-        import soundfile as sf
-
-        try:
-            info = sf.info(source)
-        except (OSError, RuntimeError) as exc:
-            raise TTSEngineError('Cannot read WAV reference') from exc
-        if info.format not in ('WAV', 'WAVEX', 'RF64') or info.samplerate < _MIN_WAV_SAMPLE_RATE:
-            raise TTSEngineError('WAV references require at least a 16 kHz sample rate')
+        _validate_wav_source(source)
 
     input_options = ['-enable_drefs', '0'] if source_format == 'm4a' else []
     try:
@@ -108,6 +119,86 @@ def _normalize(source: Path, dest: Path, source_format: str) -> None:
         raise TTSEngineError('Could not decode reference audio') from exc
 
 
+def _trim_m4a_padding(source: Path, normalized: Path) -> None:
+    """Trim a bounded AAC frame overrun only when stream timing proves the limit."""
+    import soundfile as sf
+
+    with sf.SoundFile(normalized, mode='r+') as audio:
+        if audio.frames <= _MAX_DURATION_SECONDS * audio.samplerate:
+            return
+        try:
+            result = subprocess.run(
+                [
+                    'ffprobe',
+                    '-v',
+                    'error',
+                    '-protocol_whitelist',
+                    'file',
+                    '-enable_drefs',
+                    '0',
+                    '-f',
+                    'mov',
+                    '-i',
+                    str(source),
+                    '-select_streams',
+                    'a:0',
+                    '-show_entries',
+                    'stream=codec_name,duration_ts,time_base,sample_rate',
+                    '-of',
+                    'json',
+                ],
+                capture_output=True,
+                text=True,
+                timeout=_DECODER_TIMEOUT_SECONDS,
+                check=True,
+            )
+            stream = json.loads(result.stdout)['streams'][0]
+            if stream['codec_name'] != 'aac':
+                return
+            source_rate = int(stream['sample_rate'])
+            duration = int(stream['duration_ts']) * Fraction(stream['time_base'])
+            if source_rate <= 0 or not 0 < duration <= _MAX_DURATION_SECONDS:
+                return
+            content_frames = int(duration * audio.samplerate)
+            # An AAC frame contains 1024 samples before resampling.
+            max_padding = (1024 * audio.samplerate + source_rate - 1) // source_rate
+            if 0 < audio.frames - content_frames <= max_padding:
+                audio.truncate(content_frames)
+        except (
+            subprocess.SubprocessError,
+            ValueError,
+            KeyError,
+            TypeError,
+            IndexError,
+            ZeroDivisionError,
+        ):
+            # Missing or invalid timing does not relax the decoded-duration check.
+            return
+
+
+def _same_legacy_wav_receipt(path: Path, source_sha256: str) -> str | None:
+    """Keep an existing byte-identical legacy WAV and its queued reference ID."""
+    try:
+        audio = path.open('rb')
+    except FileNotFoundError:
+        return None
+    with audio:
+        if hashlib.file_digest(audio, 'sha256').hexdigest() != source_sha256:
+            return None
+        try:
+            if read_reference_provenance(audio) is not None:
+                return None
+        except ValueError:
+            return None
+        audio.seek(0)
+        _validate_wav_source(audio)
+        audio.seek(0)
+        if validate_reference_wav(audio):
+            raise TTSEngineError('Reference failed audio quality validation')
+        audio.seek(0)
+        return reference_fingerprint(audio)
+
+
 def validate_and_save(
     source_path: Path,
     dest_path: Path,
@@ -126,11 +217,16 @@ def validate_and_save(
         raise TTSEngineError('Reference transcript is too large')
     with source_path.open('rb') as original:
         source_sha256 = hashlib.file_digest(original, 'sha256').hexdigest()
+    if overwrite and source_format == 'wav' and not consent_attested and not transcript:
+        if receipt := _same_legacy_wav_receipt(dest_path, source_sha256):
+            return receipt
     dest_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=dest_path.parent, delete=False) as staged:
         staged_path = Path(staged.name)
     try:
         _normalize(source_path, staged_path, source_format)
+        if source_format == 'm4a':
+            _trim_m4a_padding(source_path, staged_path)
         if validate_reference_wav(str(staged_path)):
             raise TTSEngineError('Reference failed audio quality validation')
         write_reference_provenance(

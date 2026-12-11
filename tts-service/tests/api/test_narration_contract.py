@@ -920,3 +920,63 @@ async def test_legacy_reference_stays_readable_and_rejected_replacement_leaves_i
     assert registry.identify('legacy-raw', validate=True) == before
     assert destination.read_bytes() == raw
     assert list(destination.parent.iterdir()) == [destination]
+
+
+async def test_same_byte_legacy_wav_reupload_keeps_pinned_identity(narrator):
+    registry = get_voice_registry()
+    path = registry.profile_path('existing-wav')
+    original = wav_bytes(143)
+    path.write_bytes(original)
+    before = registry.identify('existing-wav', validate=True)
+    inode = path.stat().st_ino
+
+    response = await narrator.http.post(
+        '/voices/upload?name=existing-wav',
+        files={'file': ('same-reference.wav', original, 'audio/wav')},
+    )
+
+    assert response.status_code == 201, response.text
+    assert response.json()['voice_reference_id'] == before.reference_id
+    assert path.stat().st_ino == inode
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize(('seconds', 'status_code'), [(120, 201), (120.01, 422)])
+async def test_m4a_duration_cap_distinguishes_padding_from_longer_input(
+    narrator, tmp_path, seconds, status_code
+):
+    rate = 44100
+    source_path = tmp_path / 'boundary.wav'
+    compressed_path = tmp_path / 'boundary.m4a'
+    t = np.arange(round(seconds * rate), dtype=np.float32) / rate
+    amplitude = np.where(t < 12, 0.0008, 0.12)
+    sf.write(source_path, amplitude * np.sin(2 * np.pi * 179 * t), rate)
+    subprocess.run(
+        [
+            'ffmpeg',
+            '-nostdin',
+            '-v',
+            'error',
+            '-i',
+            str(source_path),
+            '-c:a',
+            'aac',
+            str(compressed_path),
+        ],
+        check=True,
+        timeout=15,
+    )
+
+    response = await narrator.http.post(
+        '/voices/upload?name=boundary',
+        files={'file': ('boundary.m4a', compressed_path.read_bytes(), 'audio/mp4')},
+        data={'consent': 'true'},
+    )
+
+    assert response.status_code == status_code, response.text
+    if status_code == 201:
+        reference = get_voice_registry().identify('boundary', validate=True)
+        info = sf.info(reference.path)
+        assert info.frames == info.samplerate * 120
+    else:
+        assert 'boundary' not in get_voice_registry().list_profiles()
