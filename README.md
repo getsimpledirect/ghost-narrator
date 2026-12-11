@@ -4,7 +4,7 @@
 
 # Ghost Narrator
 
-Self-hosted AI narration for your blog, using Qwen3-TTS voice cloning and an optional narration LLM.
+Self-hosted narration for arbitrary text and Ghost CMS. The REST API uses Qwen3-TTS with an authorized voice recording. The bundled Ghost integration can use an optional narration LLM.
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
@@ -41,35 +41,23 @@ Ghost CMS (publish) → n8n (trigger) → TTS Service (narrate + synthesize) →
 
 **Static / arbitrary text:** Send any plain text to the TTS service directly via its REST API or the bundled `static-content-audio-pipeline.json` n8n workflow — no Ghost required. Use for books, series content, landing pages, or any text you want narrated.
 
-No cloud TTS API or per-character billing is required. Self-hosted compute, storage and networking can still incur hourly or monthly charges.
+Local inference works without a cloud TTS API. Optional external LLM, cloud storage, and Ghost CMS integrations have separate data paths. Review those paths for your content and voice recordings. Self-hosted compute, storage, and networking can incur costs.
 
 > **Read the full story:** [You Cannot Buy What Can Only Be Built](https://founderreality.com/blog/you-cannot-buy-what-can-only-be-built) — why we built this and how it works.
 
 ---
 
-## Cost Comparison
-
-| | ElevenLabs Scale | Ghost Narrator |
-|---|---|---|
-| Monthly cost | ~$330 | Hardware/electricity or hourly cloud compute |
-| Per-character billing | Yes | No |
-| Voice cloning | Yes | Yes (5-120s voice sample) |
-| Data privacy | Cloud | Controlled by your selected host and storage |
-| Latency | Fast | Measure on the selected host; the 2,717-word November 2026 L4 trial took about 2h10m for the job |
-| Quality | Excellent | Good to excellent (depends on tier) |
-| Effort to set up | Sign up | ~1 hour |
-
----
-
 ## What You Need
 
-Ghost Narrator is a standalone project. It needs:
+The Ghost CMS quick start uses:
 
 1. **A [Ghost](https://ghost.org/) blog** — the open-source publishing platform ([GitHub](https://github.com/TryGhost/Ghost))
 2. **Docker** — with Docker Compose V2
 3. **A voice sample** — 5-120 seconds WAV recording of your voice
 
 The bundled LLM can handle narration rewriting — Ollama (CPU/low-VRAM) or vLLM (GPU). Qwen3-TTS handles voice synthesis. Source-preserving requests do not need the narration LLM.
+
+For direct REST API use, start with the [TTS service guide](tts-service/README.md). The API works independently of Ghost and n8n.
 
 ---
 
@@ -120,7 +108,7 @@ flowchart TD
 - Docker with Docker Compose V2
 - Git
 
-**You also need:**
+**For the Ghost CMS quick start:**
 - A [Ghost](https://ghost.org/) blog ([open source](https://github.com/TryGhost/Ghost))
 - A 5-120 second WAV recording of your voice (45+ seconds recommended)
 
@@ -195,6 +183,8 @@ Never upload a private voice sample to a public audio bucket. If direct recovery
 ## Configuration
 
 ### Required
+
+These settings apply to the Ghost CMS and n8n integration.
 
 | Variable | Description |
 |----------|-------------|
@@ -351,7 +341,7 @@ curl http://localhost:8000/health       # vLLM (mid/high VRAM)
 
 ## Licensing
 
-Ghost Narrator's code is MIT licensed — do whatever you want with it.
+Ghost Narrator's code is [MIT licensed](LICENSE). Preserve the copyright and permission notices.
 
 **Qwen3-TTS (default TTS model)**
 - Licensed under [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0)
@@ -362,9 +352,7 @@ Ghost Narrator's code is MIT licensed — do whatever you want with it.
 - Licensed under [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0)
 - Fully permissive — commercial use allowed
 
-**Target state:** MIT code + Apache 2.0 models = fully permissive end-to-end. No licensing asterisks.
-
-You are responsible for complying with the licenses of the underlying models you choose to use.
+Verify the terms of each model artifact and dependency you use. Obtain the permissions required for voice recordings and narrated content.
 
 ---
 
