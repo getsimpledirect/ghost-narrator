@@ -40,11 +40,12 @@ from typing import TYPE_CHECKING, Any, Callable, Coroutine, Optional
 
 from pydub import AudioSegment
 
-from app.core.hardware import ENGINE_CONFIG
 from app.core.exceptions import SynthesisError
+from app.core.hardware import ENGINE_CONFIG
 from app.core.tts_engine import get_tts_engine
-from app.utils.text import clean_text_for_tts, has_quoted_speech, split_at_quotes
 from app.domains.synthesis.concatenate import _trim_silence
+from app.domains.voices.registry import VoiceReference
+from app.utils.text import clean_text_for_tts, has_quoted_speech, split_at_quotes
 
 if TYPE_CHECKING:
     pass
@@ -211,7 +212,7 @@ def synthesize_single_shot(
     output_path: str,
     job_id: str = 'default',
     generation_kwargs: Optional[dict] = None,
-    voice_path: Optional[str] = None,
+    voice_path: VoiceReference | str | None = None,
 ) -> str:
     """
     Synthesize a large text in a single pass using Qwen3-TTS.
@@ -297,7 +298,7 @@ def synthesize_best_of_n(
     reference_f0: Optional[float],
     job_id: str = 'default',
     generation_kwargs: Optional[dict] = None,
-    voice_path: Optional[str] = None,
+    voice_path: VoiceReference | str | None = None,
 ) -> tuple[str, dict]:
     """Adaptive best-of-N with early exit + lazy WER.
 
@@ -427,7 +428,7 @@ async def synthesize_best_of_n_async(
     reference_f0: Optional[float],
     job_id: str = 'default',
     generation_kwargs: Optional[dict] = None,
-    voice_path: Optional[str] = None,
+    voice_path: VoiceReference | str | None = None,
 ) -> tuple[str, dict]:
     """Async wrapper for synthesize_best_of_n. Runs on the thread pool."""
     if not _executor:
@@ -454,7 +455,7 @@ async def synthesize_single_shot_async(
     output_path: str,
     job_id: str = 'default',
     generation_kwargs: Optional[dict] = None,
-    voice_path: Optional[str] = None,
+    voice_path: VoiceReference | str | None = None,
 ) -> str:
     """
     Async wrapper for single-shot synthesis.
@@ -676,6 +677,7 @@ async def synthesize_with_pauses(
     output_path: str,
     job_id: str = 'default',
     generation_kwargs: Optional[dict] = None,
+    voice_path: VoiceReference | str | None = None,
 ) -> str:
     """Synthesize narrated text, inserting real silence gaps at [LONG_PAUSE] markers.
 
@@ -707,7 +709,13 @@ async def synthesize_with_pauses(
         # No LONG_PAUSE markers — single synthesis call.
         clean = clean_text_for_tts(parts[0])
         return await loop.run_in_executor(
-            _executor, synthesize_single_shot, clean, output_path, job_id, generation_kwargs
+            _executor,
+            synthesize_single_shot,
+            clean,
+            output_path,
+            job_id,
+            generation_kwargs,
+            voice_path,
         )
 
     # Multi-part path: synthesize each part, then join with 800ms silence gaps.
@@ -722,7 +730,13 @@ async def synthesize_with_pauses(
                 continue
             part_wav = str(temp_dir / f'part_{i:04d}.wav')
             await loop.run_in_executor(
-                _executor, synthesize_single_shot, clean, part_wav, job_id, generation_kwargs
+                _executor,
+                synthesize_single_shot,
+                clean,
+                part_wav,
+                job_id,
+                generation_kwargs,
+                voice_path,
             )
             part_wavs.append(part_wav)
 

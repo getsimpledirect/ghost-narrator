@@ -34,18 +34,22 @@ import shutil
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator, Optional
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+
 from app import __version__
 from app.api.middleware import APIVersionMiddleware
 from app.api.rate_limit_middleware.rate_limit import RateLimitMiddleware
-from app.api.routes import health, tts, config as config_router
+from app.api.routes import config as config_router
+from app.api.routes import health, tts
 from app.api.routes import metrics as metrics_router
 from app.cache.redis_cache import get_cache
-from app.config import GCS_BUCKET_NAME, MAX_WORKERS, REDIS_URL, OUTPUT_DIR, validate_config
+from app.config import GCS_BUCKET_NAME, MAX_WORKERS, OUTPUT_DIR, REDIS_URL, validate_config
 from app.core.logging import setup_logging
 from app.core.tts_engine import get_engine_ready_event, initialize_tts_engine
-from app.domains.job.store import get_job_store, initialize_job_store
 from app.domains.job.notification import close_http_client, initialize_http_client
+from app.domains.job.store import get_job_store, initialize_job_store
 from app.domains.storage import cleanup_gcs_client, initialize_gcs_client
 from app.domains.synthesis.service import initialize_executor, shutdown_executor
 
@@ -154,22 +158,15 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Store the task reference to prevent GC and to allow cancellation on shutdown.
     _model_loader_task = asyncio.create_task(_background_model_loader())
 
-    # Cleanup orphaned files from previous crashed runs
-    try:
-        if OUTPUT_DIR.exists():
-            for item in OUTPUT_DIR.iterdir():
-                try:
-                    if item.is_dir():
-                        shutil.rmtree(item)
-                    else:
-                        item.unlink()
-                except Exception as e:
-                    logger.warning(f'Failed to cleanup orphaned file {item}: {e}')
-        else:
-            OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-        logger.info('Cleaned up orphaned files in output directory')
-    except Exception as exc:
-        logger.warning(f'Output directory cleanup failed: {exc}')
+    # The single worker owns .work. Completed downloads and configured
+    # storage objects live outside it and survive a restart.
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    work_dir = OUTPUT_DIR / '.work'
+    if work_dir.is_dir():
+        shutil.rmtree(work_dir)
+    work_dir.mkdir(mode=0o700, exist_ok=True)
+
+    initialize_executor(MAX_WORKERS)
 
     try:
         await initialize_job_store(REDIS_URL)
@@ -177,22 +174,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     except Exception as exc:
         logger.error(f'Failed to initialize job store: {exc}')
         raise
-
-    # Reap orphaned jobs from the previous process. Runs before request
-    # handlers register, so no race with new submissions. Wrapped in
-    # try/except: a reaper failure must not block startup — the system
-    # worked before this hook existed and can survive its absence.
-    try:
-        from app.domains.job.store import reap_orphaned_jobs
-
-        counts = await reap_orphaned_jobs(get_job_store())
-        if counts:
-            details = ', '.join(f'{k}={v}' for k, v in sorted(counts.items()))
-            logger.info('Reaped %d orphan(s): %s', sum(counts.values()), details)
-        else:
-            logger.info('Reaped 0 orphans on startup')
-    except Exception as exc:
-        logger.warning('Orphan reaper failed (continuing startup): %s', exc)
 
     try:
         from app.domains.tts_config.store import initialize as initialize_tts_config_store
@@ -218,17 +199,26 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         logger.warning(f'Cache initialization failed (non-fatal): {exc}')
 
     try:
-        initialize_executor(MAX_WORKERS)
-        logger.info(f'Thread pool executor initialized with {MAX_WORKERS} workers')
-    except Exception as exc:
-        logger.error(f'Failed to initialize executor: {exc}')
-        raise
-
-    try:
         initialize_http_client()
         logger.info('HTTP client initialized')
     except Exception as exc:
         logger.warning(f'HTTP client initialization failed (non-fatal): {exc}')
+
+    # Reap orphaned jobs from the previous process. Runs before request
+    # handlers register, so no race with new submissions. Wrapped in
+    # try/except: a reaper failure must not block startup — the system
+    # worked before this hook existed and can survive its absence.
+    try:
+        from app.domains.job.store import reap_orphaned_jobs
+
+        counts = await reap_orphaned_jobs(get_job_store())
+        if counts:
+            details = ', '.join(f'{k}={v}' for k, v in sorted(counts.items()))
+            logger.info('Reaped %d orphan(s): %s', sum(counts.values()), details)
+        else:
+            logger.info('Reaped 0 orphans on startup')
+    except Exception as exc:
+        logger.warning('Orphan reaper failed (continuing startup): %s', exc)
 
     logger.info('TTS service startup complete (model loading in background)')
 
@@ -288,6 +278,13 @@ app = FastAPI(
 app.add_middleware(APIVersionMiddleware, default_version='v1')
 app.add_middleware(RateLimitMiddleware, requests_per_minute=60)
 
+
+@app.exception_handler(RequestValidationError)
+async def redact_validation_input(request: Request, exc: RequestValidationError) -> JSONResponse:
+    errors = [{key: error[key] for key in ('loc', 'msg', 'type')} for error in exc.errors()]
+    return JSONResponse(status_code=422, content={'detail': errors})
+
+
 app.include_router(health.router)
 app.include_router(tts.router)
 app.include_router(config_router.router)
@@ -295,6 +292,7 @@ app.include_router(config_router.router)
 # Lazy import voices router - check for python-multipart first
 try:
     import python_multipart  # noqa: F401 - just check availability
+
     from app.api.routes.voices import router as voices_router
 
     app.include_router(voices_router)

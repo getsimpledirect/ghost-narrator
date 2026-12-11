@@ -32,9 +32,11 @@ and notifications.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
-import os
+import math
 import shutil
+import tempfile
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -42,39 +44,46 @@ from typing import Optional
 
 from pydub import AudioSegment as _AudioSegment
 
-from app.core.exceptions import (
-    ChunkExhaustedError,
-    JobDeletedError,
-    NarrationError,
-    SynthesisError,
-    StorageError,
-    AudioProcessingError,
-    StorageUploadError,
-)
 from app.config import (
-    DEVICE,
+    ARTIFACT_DIR_NAME,
     MAX_JOB_DURATION_SECONDS,
     MP3_BITRATE,
     OUTPUT_DIR,
+    SELECTED_TTS_MODEL,
+    TARGET_LUFS,
+    TTS_LANGUAGE,
 )
-from app.domains.narration.factory import get_narration_strategy
+from app.core.exceptions import (
+    ChunkExhaustedError,
+    InvalidArtifactError,
+    JobDeletedError,
+    NarrationError,
+    StorageUploadError,
+    VerificationUnavailableError,
+)
 from app.core.hardware import ENGINE_CONFIG, get_studio_segment_words
-from app.domains.synthesis.quality import validate_audio_quality, apply_final_mastering
-from app.domains.synthesis.quality_check import (
-    _quality_check_and_resynthesize,
-    _check_segment_consistency,
-)
-from app.domains.job.store import get_job_store
 from app.domains.job.notification import notify_job_completed, notify_job_failed
+from app.domains.job.state import TERMINAL_STATES
+from app.domains.job.store import get_job_store
+from app.domains.narration.factory import get_narration_strategy
 from app.domains.storage import get_storage_backend
-from app.domains.tts_config.store import get_effective_config
+from app.domains.synthesis.concatenate import concatenate_audio_auto
+from app.domains.synthesis.quality import apply_final_mastering, inspect_mp3, validate_audio_quality
+from app.domains.synthesis.quality_check import (
+    WER_THRESHOLD,
+    SegmentVerification,
+    _check_segment_consistency,
+    _quality_check_and_resynthesize,
+)
 from app.domains.synthesis.service import (
     cleanup_chunk_files,
     get_executor,
     synthesize_best_of_n_async,
+    synthesize_single_shot_async,
     synthesize_with_pauses,
 )
-from app.domains.synthesis.concatenate import concatenate_audio_auto
+from app.domains.tts_config.store import get_effective_config
+from app.domains.voices.registry import get_voice_registry
 
 logger = logging.getLogger(__name__)
 
@@ -143,157 +152,151 @@ async def run_tts_job(
         RuntimeError: For fatal pipeline initialization or processing failures.
     """
     start_time = time.time()
+    processing_started = None
     loop = asyncio.get_running_loop()
-    job_dir = OUTPUT_DIR / job_id
-    raw_wav = str(OUTPUT_DIR / f'{job_id}_raw.wav')
-    final_mp3 = str(OUTPUT_DIR / f'{job_id}.mp3')
+    job_dir = None
+    final_mp3 = None
     job_store = get_job_store()
     executor = get_executor()
+    initial = await job_store.get(job_id, strict=True)
+    if not initial or initial.get('status') in TERMINAL_STATES:
+        return
+
+    created_at = initial.get('created_at')
+    # The stored payload is authoritative if an earlier dispatch arrived
+    # after expiry and the ID was already assigned to a new request.
+    if initial.get('text') is not None:
+        text = initial['text']
+        gcs_object_path = initial['gcs_object_path']
+        site_slug = initial.get('site_slug', 'site')
+        preserve_source_wording = initial.get('preserve_source_wording', preserve_source_wording)
+
+    async def update_job(updates: dict, *, expected_status: str | None = None) -> bool:
+        return await job_store.update(
+            job_id,
+            updates,
+            expected_status=expected_status,
+            expected_created_at=created_at,
+        )
+
+    verification_mode = initial.get('verification', {}).get(
+        'mode', 'verified' if preserve_source_wording else 'unverified'
+    )
+    verified = verification_mode == 'verified'
+    evidence = SegmentVerification()
+    warnings: list[dict] = []
+    quality: dict = {}
+    failure_code = 'JOB_FAILED'
+    operation = 'Service could not complete synthesis'
+    segment_count = 0
+    verified_outcome = 'unavailable' if verified else 'skipped'
+
+    def verification(status: str, failed_segments: list[int] | None = None) -> dict:
+        report = evidence.report()
+        if not verified:
+            report.update(word_error_rate=None, checked_segments=0)
+        return {
+            'mode': verification_mode,
+            'status': status,
+            'wer_threshold': WER_THRESHOLD if verified else None,
+            'failed_segments': failed_segments or [],
+            'acoustic_metrics': quality or None,
+            **report,
+        }
 
     async def _check_status() -> None:
-        """Check if job is deleted or paused."""
-        paused_iterations = 0
-        max_paused_iterations = 1800  # 30 minutes max pause
+        """Wait for an in-process pause, or stop on a terminal transition."""
+        deadline = loop.time() + 1800
         while True:
-            job = await job_store.get(job_id)
-            if not job or job.get('status') == 'deleted':
-                raise JobDeletedError(f'Job {job_id} was deleted')
-            if job.get('status') == 'paused':
-                paused_iterations += 1
-                if paused_iterations >= max_paused_iterations:
-                    raise JobDeletedError(f'Job {job_id} exceeded maximum pause duration')
-                await asyncio.sleep(2)
-                continue
-            paused_iterations = 0  # Reset counter when job is no longer paused
-            return
-
-    # Track temp files for cleanup
-    normalized_temp_files: list[str] = []
-
-    # Validate executor is initialized
-    if executor is None:
-        logger.error(f'[{job_id}] Thread pool executor not initialized')
-        await job_store.update(
-            job_id,
-            {
-                'status': 'failed',
-                'error': 'Service not properly initialized: executor unavailable',
-                'completed_at': time.time(),
-                'duration_seconds': 0,
-            },
-        )
-        return
-
-    # Create job directory
-    try:
-        job_dir.mkdir(parents=True, exist_ok=True)
-    except Exception as exc:
-        logger.error(f'[{job_id}] Failed to create job directory: {exc}')
-        await job_store.update(
-            job_id,
-            {
-                'status': 'failed',
-                'error': f'Directory creation failed: {exc}',
-                'completed_at': time.time(),
-                'duration_seconds': 0,
-            },
-        )
-        return
-
-    logger.info(f'[{job_id}] Job started - {len(text)} chars, device={DEVICE}')
+            job = await job_store.get(job_id, strict=True)
+            if (
+                not job
+                or job.get('status') in TERMINAL_STATES
+                or job.get('created_at') != created_at
+            ):
+                raise JobDeletedError('Job was cancelled or removed')
+            if job.get('status') != 'paused':
+                return
+            if loop.time() >= deadline:
+                raise TimeoutError('Maximum pause duration exceeded')
+            await asyncio.sleep(2)
 
     try:
-        # Mark as queued — will transition to 'processing' once GPU slot is acquired.
-        # This keeps the status honest while the job waits behind other jobs.
-        await job_store.update(job_id, {'status': 'queued'})
+        failure_code = 'ENGINE_UNAVAILABLE'
+        operation = 'Synthesis engine did not become ready'
+        if executor is None:
+            raise RuntimeError('Executor unavailable')
 
-        # Wait for TTS engine to be ready (event-driven, no polling)
-        from app.core.tts_engine import get_tts_engine, get_engine_ready_event
+        from app.core.tts_engine import get_engine_ready_event, get_tts_engine
 
         engine = get_tts_engine()
         if not engine.is_ready:
-            ready_event = get_engine_ready_event()
-            # If engine was already initialized before this event was created, set it
-            if engine.is_ready:
-                ready_event.set()
-            else:
-                try:
-                    await asyncio.wait_for(ready_event.wait(), timeout=60.0)
-                except asyncio.TimeoutError:
-                    raise RuntimeError('TTS engine failed to initialize within timeout')
-
+            await asyncio.wait_for(get_engine_ready_event().wait(), timeout=300.0)
         if not engine.is_ready:
-            raise RuntimeError('TTS engine failed to initialize within timeout')
+            raise RuntimeError('Engine unavailable')
 
-        # Clear any stale cancel flag from a previous run of the same job_id.
-        # DELETE /tts/{job_id} calls engine.cancel_job() which persists in the
-        # in-memory set until the engine restarts. If the same ID is resubmitted
-        # without a restart, synthesis would immediately raise SynthesisError.
-        engine.uncancel_job(job_id)
+        generation_kwargs, _ = await get_effective_config()
+        job_seed = int(hashlib.sha256(job_id.encode()).hexdigest()[:8], 16) % (2**31)
+        generation_kwargs = {**generation_kwargs, 'seed': job_seed}
 
-        # Validate reference voice quality — fail fast before any GPU work
-        from app.config import VOICE_SAMPLE_PATH
-        from app.domains.voices.validate import validate_reference_wav
-
-        voice_errors = validate_reference_wav(VOICE_SAMPLE_PATH)
-        if voice_errors:
-            error_msg = '; '.join(voice_errors)
-            logger.error('[%s] Reference voice validation failed: %s', job_id, error_msg)
-            await job_store.update(
-                job_id,
-                {
-                    'status': 'failed',
-                    'error': f'Reference voice invalid: {error_msg}',
-                    'completed_at': time.time(),
-                    'duration_seconds': time.time() - start_time,
-                },
-            )
-            return
-
-        # Obtain reference F0 for speaker-drift gating — pre-computed from voice sample
-        _reference_f0 = getattr(engine, 'reference_f0', None)
-
-        # Fetch generation config once (async Redis read) before entering thread pool
-        generation_kwargs, _overrides = await get_effective_config()
-
-        # Fix seed per job — same job_id always produces the same audio on retry.
-        # The seed is popped from gen_kw inside the engine before forwarding to the
-        # model, so it never reaches generate_voice_clone as an unexpected kwarg.
-        import hashlib as _hashlib
-
-        _job_seed = int(_hashlib.sha256(job_id.encode()).hexdigest()[:8], 16) % (2**31)
-        generation_kwargs = {**generation_kwargs, 'seed': _job_seed}
-
-        # Acquire GPU slot — serializes narration + synthesis + mastering.
-        # One job runs its full pipeline at a time; the next job waits here.
-        # Upload, cleanup, and webhook fire AFTER release so the slot is not
-        # held during network I/O.
-        logger.info(f'[{job_id}] Waiting for GPU slot...')
         async with get_gpu_semaphore():
-            logger.info(f'[{job_id}] GPU slot acquired')
-
-            # Transition from 'queued' to 'processing' now that we hold the GPU slot.
-            # started_at reflects when GPU work actually began, not queue entry time.
-            await job_store.update(
-                job_id,
-                {
-                    'status': 'processing',
-                    'started_at': time.time(),
+            await _check_status()
+            processing_started = time.time()
+            start_updates = {
+                'status': 'processing',
+                'started_at': processing_started,
+                'model': SELECTED_TTS_MODEL,
+                'generation_config': {
+                    **generation_kwargs,
+                    'language': TTS_LANGUAGE,
+                    'studio_segment_words': get_studio_segment_words(),
+                    'best_of_n': ENGINE_CONFIG.best_of_n,
+                    'mp3_bitrate': MP3_BITRATE,
                 },
-            )
+                'progress': {'phase': 'narration'},
+            }
+            while not await update_job(start_updates, expected_status='queued'):
+                current = await job_store.get(job_id, strict=True)
+                if not current or current['status'] != 'paused':
+                    return
+                await _check_status()
 
+            engine.uncancel_job(job_id)
+            failure_code = 'OUTPUT_UNAVAILABLE'
+            operation = 'Could not create the job workspace'
+            work_dir = OUTPUT_DIR / '.work'
+            work_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            job_dir = Path(tempfile.mkdtemp(prefix=f'{job_id}-', dir=work_dir))
+            raw_wav = str(job_dir / 'raw.wav')
+            staged_mp3 = job_dir / 'final.mp3'
+            failure_code = 'VOICE_REFERENCE_CHANGED'
+            operation = 'Selected reference is missing or has changed. Submit a new job after checking the voice profile.'
+            voice = await loop.run_in_executor(
+                executor,
+                lambda: get_voice_registry().identify(
+                    initial.get('voice_profile', 'default'),
+                    snapshot=job_dir / 'reference.wav',
+                    validate=not initial.get('voice_reference_id'),
+                ),
+            )
+            expected_reference = initial.get('voice_reference_id')
+            if expected_reference and voice.reference_id != expected_reference:
+                raise RuntimeError('Voice reference identity changed')
+            await _check_status()
+            failure_code = 'SYNTHESIS_FAILED'
+            operation = 'Speech synthesis failed'
             # Hard wall-clock limit — if the job hangs (stuck synthesis, OOM recovery,
             # CUDA driver issue), the semaphore would be held forever without this.
             # asyncio.timeout cancels the current task after MAX_JOB_DURATION_SECONDS,
             # which unblocks any awaiting run_in_executor call and releases the semaphore.
             try:
                 async with asyncio.timeout(MAX_JOB_DURATION_SECONDS):
+                    reference_f0 = await loop.run_in_executor(
+                        executor, engine.reference_f0_for, voice
+                    )
                     # ─── PHASE 1: NARRATION ──────────────────────────────────────────
-                    # LLM rewrites article text into a spoken-form narration script.
-                    # No audio is generated in this phase — narration and synthesis are
-                    # fully decoupled. The prior architecture synthesized TTS chunks
-                    # during narration then discarded them to re-synthesize via
-                    # single-shot, causing 5-10× redundant GPU work per job.
+                    # Standalone scripts go straight to synthesis. The
+                    # legacy rewrite completes before the segment plan is built.
                     await _check_status()
                     logger.info(f'[{job_id}] Phase 1: narration...')
                     if preserve_source_wording:
@@ -302,15 +305,19 @@ async def run_tts_job(
                     else:
                         try:
                             narration = get_narration_strategy()
-                        except Exception as exc:
-                            logger.warning(f'[{job_id}] Narration strategy init failed: {exc}')
+                        except Exception:
+                            warnings.append(
+                                {
+                                    'code': 'NARRATION_FALLBACK',
+                                    'message': 'Rewrite service unavailable. Used the legacy normalization path.',
+                                }
+                            )
                             narration = None
 
                     chunk_wav_paths: list[str] = []
                     all_chunks: list[str] = []
                     narrated_segments: list[str] = []
                     total_words = 0
-                    narration_skipped = False
 
                     with _span('tts.narration'):
                         if narration is not None:
@@ -324,18 +331,19 @@ async def run_tts_job(
                                 )
                             except NarrationError:
                                 raise  # critical truncation — do not fall back to raw text
-                            except Exception as exc:
-                                logger.warning(
-                                    f'[{job_id}] Narration failed, using raw text: {exc}'
+                            except Exception:
+                                warnings.append(
+                                    {
+                                        'code': 'NARRATION_FALLBACK',
+                                        'message': 'Rewrite failed. Used the legacy normalization path.',
+                                    }
                                 )
                                 from app.utils.normalize import normalize_for_narration
 
                                 narrated_segments = [normalize_for_narration(text)]
-                                narration_skipped = True
                         else:
                             if preserve_source_wording:
-                                narrated_segments = [text.strip()]
-                                narration_skipped = True
+                                narrated_segments = [text]
                             else:
                                 from app.utils.normalize import normalize_for_narration
 
@@ -358,34 +366,43 @@ async def run_tts_job(
                     # keep every synthesis call inside Qwen3-TTS's competent AR horizon,
                     # so voice timbre, pitch, and pacing stay stable throughout long
                     # narration. All segments condition on the same clean reference audio
-                    # (VOICE_SAMPLE_PATH) to anchor voice identity; AR drift is bounded
+                    # to anchor voice identity; AR drift is bounded
                     # per-segment and does not propagate across segment boundaries.
                     #
                     #  ≤ seg_words → single synthesis call (very short content)
                     #  > seg_words → multi-segment synthesis with crossfade concat
                     seg_words = get_studio_segment_words()
                     await _check_status()
+                    await update_job({'progress': {'phase': 'synthesis'}})
 
                     with _span('tts.synthesis'):
                         if total_words <= seg_words:
-                            # Short content: synthesize with real silence at [LONG_PAUSE]
-                            # boundaries. synthesize_with_pauses splits the narrated text
-                            # at [LONG_PAUSE] markers, synthesizes each part independently,
-                            # and joins with 800ms AudioSegment.silent() — deterministic
-                            # gaps the autoregressive TTS model cannot produce reliably.
+                            # Rewrite mode inserts silence for legacy pause markers.
+                            # Exact mode hands off the script as supplied.
                             logger.info(f'[{job_id}] Phase 2: single-shot ({total_words} words)')
                             from app.utils.text import clean_text_for_tts
 
                             single_shot_wav = str(job_dir / 'single_shot.wav')
+                            synthesize = (
+                                synthesize_single_shot_async
+                                if preserve_source_wording
+                                else synthesize_with_pauses
+                            )
                             chunk_wav_paths = [
-                                await synthesize_with_pauses(
+                                await synthesize(
                                     text=full_narrated_text,
                                     output_path=single_shot_wav,
                                     job_id=job_id,
                                     generation_kwargs=generation_kwargs,
+                                    voice_path=voice,
                                 )
                             ]
-                            all_chunks = [clean_text_for_tts(full_narrated_text)]
+                            all_chunks = [
+                                full_narrated_text
+                                if preserve_source_wording
+                                else clean_text_for_tts(full_narrated_text)
+                            ]
+                            segment_count = 1
                             logger.info(f'[{job_id}] Single-shot synthesis complete')
                         else:
                             # Long content: split at paragraph boundaries into short
@@ -395,9 +412,9 @@ async def run_tts_job(
                             # competent AR horizon — voice timbre, pitch, and pacing stay
                             # stable because no call ever runs long enough to accumulate
                             # drift. Every segment conditions on the same clean reference
-                            # (VOICE_SAMPLE_PATH) rather than the previous segment's tail,
+                            # rather than the previous segment's tail,
                             # so per-segment AR drift cannot propagate across boundaries.
-                            from app.utils.text import split_into_large_segments, clean_text_for_tts
+                            from app.utils.text import clean_text_for_tts, split_into_large_segments
 
                             sentence_segments = split_into_large_segments(
                                 full_narrated_text, seg_words
@@ -433,11 +450,25 @@ async def run_tts_job(
                             segment_texts: list[str] = []
                             n_variants = ENGINE_CONFIG.best_of_n
 
+                            segment_count = len(sentence_segments)
+                            await update_job(
+                                {
+                                    'progress': {
+                                        'phase': 'synthesis',
+                                        'segments_completed': 0,
+                                        'segments_total': segment_count,
+                                    }
+                                },
+                            )
                             for seg_idx, segment_text in enumerate(sentence_segments):
                                 if not segment_text.strip():
                                     continue
                                 await _check_status()
-                                clean_seg = clean_text_for_tts(segment_text)
+                                clean_seg = (
+                                    segment_text
+                                    if preserve_source_wording
+                                    else clean_text_for_tts(segment_text)
+                                )
                                 if not clean_seg.strip():
                                     continue
                                 segment_wav = str(job_dir / f'segment_{seg_idx:04d}.wav')
@@ -450,13 +481,22 @@ async def run_tts_job(
                                     text=clean_seg,
                                     output_path=segment_wav,
                                     n_variants=n_variants,
-                                    reference_f0=_reference_f0,
+                                    reference_f0=reference_f0,
                                     job_id=job_id,
                                     generation_kwargs=generation_kwargs,
-                                    voice_path=None,
+                                    voice_path=voice,
                                 )
                                 segment_wavs.append(segment_path)
                                 segment_texts.append(clean_seg)
+                                await update_job(
+                                    {
+                                        'progress': {
+                                            'phase': 'synthesis',
+                                            'segments_completed': len(segment_wavs),
+                                            'segments_total': segment_count,
+                                        }
+                                    },
+                                )
                                 logger.info(
                                     f'[{job_id}] Segment {seg_idx + 1}'
                                     f'/{len(sentence_segments)} complete'
@@ -471,47 +511,43 @@ async def run_tts_job(
                             logger.info(
                                 f'[{job_id}] Quality check on {len(segment_wavs)} segments...'
                             )
-                            try:
-                                segment_wavs = await _quality_check_and_resynthesize(
-                                    segment_wavs,
-                                    segment_texts,
-                                    job_id,
-                                    engine,
-                                    loop,
-                                    executor,
-                                    generation_kwargs,
-                                    reference_f0=_reference_f0,
-                                    require_wer_pass=preserve_source_wording,
-                                )
-                            except ChunkExhaustedError as exc:
-                                raise RuntimeError(
-                                    f'Audio quality gate: chunk {exc.chunk_idx} failed all synthesis strategies. '
-                                    'Job aborted to prevent shipping broken audio.'
-                                ) from exc
-
-                            # Loudness consistency: re-synthesize any segment whose
-                            # loudness deviates > 3 dB from the median across segments.
-                            await _check_status()
-                            logger.info(
-                                f'[{job_id}] Loudness consistency check across {len(segment_wavs)} segments...'
+                            await update_job(
+                                {
+                                    'progress': {
+                                        'phase': 'verification',
+                                        'segments_completed': len(segment_wavs),
+                                        'segments_total': segment_count,
+                                    }
+                                },
                             )
-                            try:
-                                segment_wavs = await _check_segment_consistency(
-                                    segment_wavs,
-                                    segment_texts,
-                                    job_id,
-                                    engine,
-                                    loop,
-                                    executor,
-                                    generation_kwargs,
-                                    reference_f0=_reference_f0,
-                                    require_wer_pass=preserve_source_wording,
-                                )
-                            except ChunkExhaustedError as exc:
-                                raise RuntimeError(
-                                    f'Audio quality gate: chunk {exc.chunk_idx} failed all synthesis strategies. '
-                                    'Job aborted to prevent shipping broken audio.'
-                                ) from exc
+                            segment_wavs = await _quality_check_and_resynthesize(
+                                segment_wavs,
+                                segment_texts,
+                                job_id,
+                                engine,
+                                loop,
+                                executor,
+                                generation_kwargs,
+                                reference_f0=reference_f0,
+                                require_wer_pass=verified,
+                                voice_path=voice,
+                                evidence=evidence,
+                            )
+
+                            await _check_status()
+                            segment_wavs = await _check_segment_consistency(
+                                segment_wavs,
+                                segment_texts,
+                                job_id,
+                                engine,
+                                loop,
+                                executor,
+                                generation_kwargs,
+                                reference_f0=reference_f0,
+                                require_wer_pass=verified,
+                                voice_path=voice,
+                                evidence=evidence,
+                            )
 
                             if len(segment_wavs) > 1:
                                 # Use the pause-based concat (NOT overlap-based).
@@ -546,44 +582,43 @@ async def run_tts_job(
                         logger.info(
                             f'[{job_id}] Quality check on {len(chunk_wav_paths)} audio file(s)...'
                         )
-                        try:
-                            chunk_wav_paths = await _quality_check_and_resynthesize(
-                                chunk_wav_paths,
-                                all_chunks,
-                                job_id,
-                                engine,
-                                loop,
-                                executor,
-                                generation_kwargs,
-                                reference_f0=_reference_f0,
-                                require_wer_pass=preserve_source_wording,
-                            )
-                        except ChunkExhaustedError as exc:
-                            raise RuntimeError(
-                                f'Audio quality gate: chunk {exc.chunk_idx} failed all synthesis strategies. '
-                                'Job aborted to prevent shipping broken audio.'
-                            ) from exc
+                        await update_job(
+                            {
+                                'progress': {
+                                    'phase': 'verification',
+                                    'segments_completed': 1,
+                                    'segments_total': 1,
+                                }
+                            },
+                        )
+                        chunk_wav_paths = await _quality_check_and_resynthesize(
+                            chunk_wav_paths,
+                            all_chunks,
+                            job_id,
+                            engine,
+                            loop,
+                            executor,
+                            generation_kwargs,
+                            reference_f0=reference_f0,
+                            require_wer_pass=verified,
+                            voice_path=voice,
+                            evidence=evidence,
+                        )
 
-                    # Step 3: Skip per-chunk normalization — it causes inconsistent loudness
-                    # between chunks (single-pass loudnorm is inaccurate). Final mastering
-                    # applies proper two-pass loudness normalization to the entire file.
+                    if verified and len(evidence.wer_by_segment) != segment_count:
+                        raise VerificationUnavailableError('Transcript evidence is incomplete', 0)
+
                     await _check_status()
-                    logger.info(
-                        f'[{job_id}] Skipping per-chunk normalization (relying on final mastering)'
+                    await update_job(
+                        {
+                            'progress': {
+                                'phase': 'mastering',
+                                'segments_completed': segment_count,
+                                'segments_total': segment_count,
+                            }
+                        },
                     )
-                    normalized_wav_paths = chunk_wav_paths
-
-                    # Step 4: Copy single WAV to raw_wav — always exactly one file at this
-                    # point (single-shot or pre-merged segments), so no concatenation needed.
-                    await _check_status()
-                    shutil.copy2(normalized_wav_paths[0], raw_wav)
-
-                    # Verify raw WAV was created
-                    if not Path(raw_wav).exists():
-                        raise RuntimeError('Raw WAV file was not created')
-
-                    raw_size = Path(raw_wav).stat().st_size / (1024 * 1024)
-                    logger.info(f'[{job_id}] Raw WAV created ({raw_size:.2f} MB)')
+                    shutil.copy2(chunk_wav_paths[0], raw_wav)
 
                     # Step 4.5: Neural speech enhancement (DeepFilterNet).
                     # Runs before mastering so LUFS normalization and the
@@ -599,8 +634,15 @@ async def run_tts_job(
                         await loop.run_in_executor(executor, enhance_audio, raw_wav, None)
                     except Exception as enh_exc:
                         logger.warning(
-                            f'[{job_id}] Enhancement raised unexpectedly: {enh_exc} - '
-                            'proceeding with raw WAV'
+                            'Enhancement unavailable for job "%s" (%s); used original WAV',
+                            job_id,
+                            type(enh_exc).__name__,
+                        )
+                        warnings.append(
+                            {
+                                'code': 'ENHANCEMENT_UNAVAILABLE',
+                                'message': 'Mastered the original WAV.',
+                            }
                         )
 
                     # Step 5: Apply final mastering (tier-based LUFS, sample rate, bitrate)
@@ -610,258 +652,184 @@ async def run_tts_job(
                         executor,
                         apply_final_mastering,
                         raw_wav,
-                        final_mp3,
+                        str(staged_mp3),
                     )
 
-                    mastering_used_fallback = False
                     if not mastering_ok:
-                        # Fallback: use the raw MP3 if mastering fails
-                        logger.warning(f'[{job_id}] Mastering failed, falling back to raw export')
-                        # Fallback: export raw WAV to MP3 without mastering
-                        if Path(raw_wav).exists():
-                            seg = _AudioSegment.from_wav(raw_wav)
-                            seg.export(final_mp3, format='mp3', bitrate=MP3_BITRATE)
-                            mastering_used_fallback = True
+                        seg = _AudioSegment.from_wav(raw_wav)
+                        seg.export(staged_mp3, format='mp3', bitrate=MP3_BITRATE)
+                        warnings.append(
+                            {
+                                'code': 'MASTERING_FALLBACK',
+                                'message': 'Used raw MP3 export after mastering failed.',
+                            }
+                        )
 
-                    # Verify final MP3 was created
-                    if not Path(final_mp3).exists():
-                        raise RuntimeError('Final MP3 file was not created')
+            except asyncio.TimeoutError as exc:
+                failure_code = 'JOB_TIMEOUT'
+                operation = 'Job exceeded the maximum processing duration'
+                raise RuntimeError(operation) from exc
 
-                    mp3_size = Path(final_mp3).stat().st_size / (1024 * 1024)
-                    logger.info(f'[{job_id}] Final MP3 created ({mp3_size:.2f} MB)')
+        failure_code = 'ARTIFACT_INVALID'
+        operation = 'Generated MP3 is missing, empty or undecodable'
+        audio_seconds, size, checksum = await loop.run_in_executor(
+            executor, inspect_mp3, staged_mp3
+        )
 
-            except asyncio.TimeoutError:
-                raise RuntimeError(
-                    f'[{job_id}] Job exceeded maximum duration of {MAX_JOB_DURATION_SECONDS}s — '
-                    f'GPU slot released; check logs for stuck synthesis or LLM calls'
-                )
+        failure_code = 'VERIFICATION_FAILED'
+        operation = 'Final audio did not meet acoustic thresholds'
+        quality = (
+            await loop.run_in_executor(executor, validate_audio_quality, str(staged_mp3)) or {}
+        )
+        quality = {key: value for key, value in quality.items() if math.isfinite(value)}
+        thresholds = {'true_peak_dbfs', 'integrated_lufs', 'long_silence_gaps_count'}
+        if verified and not thresholds <= quality.keys():
+            failure_code = 'VERIFICATION_UNAVAILABLE'
+            operation = 'Final acoustic measurements were incomplete'
+            raise RuntimeError(operation)
+        if (
+            quality.get('true_peak_dbfs', -1.0) > -1.0
+            or abs(quality.get('integrated_lufs', float(TARGET_LUFS)) - float(TARGET_LUFS)) > 3.0
+            or quality.get('long_silence_gaps_count', 0) > 3
+        ):
+            raise RuntimeError(operation)
+        verified_outcome = 'passed' if verified else 'skipped'
 
-        # GPU slot released — next queued job can start its pipeline.
-        logger.info(f'[{job_id}] GPU slot released')
-
-        # Step 6: Quality validation — gate on final file metrics.
-        # validate_audio_quality already runs; we now fail the job if the output
-        # exceeds safe thresholds rather than shipping broken audio silently.
-        try:
-            quality = await loop.run_in_executor(
-                executor,
-                validate_audio_quality,
-                final_mp3,
-            )
-            if quality:
-                logger.info(f'[{job_id}] Quality metrics: {quality}')
-                _tp = quality.get('true_peak_dbfs')
-                _lufs = quality.get('integrated_lufs')
-                _silences = quality.get('long_silence_gaps_count', 0)
-                from app.config import TARGET_LUFS as _TARGET_LUFS
-
-                _lufs_target = float(_TARGET_LUFS)
-                if _tp is not None and _tp > -1.0:
-                    raise RuntimeError(
-                        f'[{job_id}] Final audio exceeds true-peak limit: {_tp:.1f} dBTP > -1.0 dBTP. '
-                        'Mastering limiter likely did not run (check mastering logs).'
-                    )
-                if _lufs is not None and abs(_lufs - _lufs_target) > 3.0:
-                    raise RuntimeError(
-                        f'[{job_id}] Final audio LUFS outside tolerance: {_lufs:.1f} LUFS '
-                        f'(target {_lufs_target:.1f} ± 3.0). Mastering may have failed.'
-                    )
-                # Allow up to 3 long silences — legitimate paragraph breaks at
-                # [LONG_PAUSE] markers can produce gaps up to ~1.5s.  More than 3
-                # indicates dead chunks or synthesis failures, not natural pauses.
-                if _silences and _silences > 3:
-                    raise RuntimeError(
-                        f'[{job_id}] Final audio contains {_silences} long silence gap(s) '
-                        '(> 3 is abnormal). Check synthesis and mastering logs.'
-                    )
-        except RuntimeError:
-            raise  # propagate quality gate failures
-        except Exception as exc:
-            logger.warning(f'[{job_id}] Quality check failed (non-fatal): {exc}')
-
-        # Step 7: Upload to storage backend
         await _check_status()
-        audio_uri: Optional[str] = None
-        try:
-            with _span('tts.storage_upload'):
-                backend = get_storage_backend()
-                audio_uri = await backend.upload(
-                    Path(final_mp3),
-                    job_id,
-                    site_slug,
-                    storage_path=gcs_object_path,
-                )
-        except Exception as exc:
-            raise StorageUploadError(f'Storage upload failed: {exc}') from exc
-        if not audio_uri:
-            raise StorageUploadError('Storage backend returned no playable audio URI')
-
-        # Step 8: Cleanup chunk directory and temp files
-        cleanup_chunk_files(job_dir, job_id)
-        _cleanup_temp_files(normalized_temp_files, job_id)
-        _cleanup_intermediate(raw_wav, job_id)
-
-        # Calculate total duration
-        total_duration = time.time() - start_time
-
-        # Update job status to completed
-        completed_data: dict = {
-            'status': 'completed',
-            'audio_uri': audio_uri,
-            'gcs_uri': audio_uri,  # backward compat
-            'local_path': final_mp3,
-            'completed_at': time.time(),
-            'duration_seconds': total_duration,
+        failure_code = 'STORAGE_UPLOAD_FAILED'
+        operation = 'Could not store the generated MP3'
+        artifact_dir = OUTPUT_DIR / ARTIFACT_DIR_NAME
+        artifact_dir.mkdir(mode=0o700, exist_ok=True)
+        published_path = artifact_dir / f'{job_dir.name}.mp3'
+        # Record the cleanup path before creating the durable link. A restart
+        # or an uncertain completion write can leave the job processing.
+        upload = {
+            'local_path': str(published_path),
+            'progress': {
+                'phase': 'upload',
+                'segments_completed': segment_count,
+                'segments_total': segment_count,
+            },
         }
-        if narration_skipped and preserve_source_wording:
-            completed_data['narration_mode'] = 'source_preserved'
-        elif narration_skipped:
-            completed_data['narration_skipped'] = (
-                'Narration failed; raw article text was synthesized'
+        while not await update_job(upload, expected_status='processing'):
+            await _check_status()
+        with _span('tts.storage_upload'):
+            backend = get_storage_backend()
+            audio_uri = await asyncio.wait_for(
+                backend.upload(staged_mp3, job_id, site_slug, storage_path=gcs_object_path),
+                timeout=300,
             )
-        if mastering_used_fallback:
-            completed_data['mastering_warning'] = 'Audio mastering failed; raw export used'
-        await job_store.update(job_id, completed_data)
+        if not audio_uri:
+            raise StorageUploadError('Storage backend returned no artifact location')
 
-        # Record metrics for job completion
-        from app.api.routes.metrics import record_job_completed
-
-        record_job_completed(total_duration)
-
-        logger.info(
-            f'[{job_id}] ✓ Job completed in {total_duration:.1f}s '
-            f'({total_words} words, {len(all_chunks)} chunks)'
-        )
-
-        # Step 9: Notify webhook
-        await notify_job_completed(job_id, audio_uri)
-
-    except (
-        SynthesisError,
-        StorageError,
-        AudioProcessingError,
-        StorageUploadError,
-    ) as exc:
-        duration = time.time() - start_time
-        logger.error(
-            f'[{job_id}] ✗ Job failed due to specific domain error after {duration:.1f}s: {exc}'
-        )
-
-        _cleanup_failed_job(job_dir, final_mp3, job_id)
-        _cleanup_temp_files(normalized_temp_files, job_id)
-        _cleanup_intermediate(raw_wav, job_id)
-
-        error_name = exc.__class__.__name__
-        error_msg = str(exc)[:450]
-
-        await job_store.update(
-            job_id,
-            {
-                'status': 'failed',
-                'error': f'{error_name}: {error_msg}',
-                'completed_at': time.time(),
-                'duration_seconds': duration,
+        await _check_status()
+        published_path.hardlink_to(staged_mp3)
+        final_mp3 = published_path
+        finished = time.time()
+        duration = finished - processing_started
+        completed = {
+            'status': 'completed',
+            'text': None,
+            'reference_transcript': None,
+            'audio_uri': audio_uri,
+            'gcs_uri': audio_uri,
+            'local_path': str(final_mp3),
+            'completed_at': finished,
+            'duration_seconds': finished - start_time,
+            'processing_seconds': duration,
+            'audio_duration_seconds': audio_seconds,
+            'verification': verification(verified_outcome),
+            'artifact': {
+                'format': 'mp3',
+                'size_bytes': size,
+                'sha256': checksum,
+                'download_url': f'/tts/download/{job_id}',
             },
-        )
-
-        # Record metrics for job failure
-        from app.api.routes.metrics import record_job_failed
-
-        record_job_failed()
-
-        await notify_job_failed(job_id, f'{error_name}: {error_msg}')
-
-    except Exception as exc:
-        duration = time.time() - start_time
-        logger.error(
-            f'[{job_id}] ✗ Job failed after {duration:.1f}s: {exc}',
-            exc_info=not isinstance(exc, JobDeletedError),
-        )
-
-        # Handle explicit deletion
-        if isinstance(exc, JobDeletedError):
-            logger.info(f'[{job_id}] Aborting job due to deletion')
-            _cleanup_failed_job(job_dir, final_mp3, job_id)
-            _cleanup_temp_files(normalized_temp_files, job_id)
-            _cleanup_intermediate(raw_wav, job_id)
-            return
-
-        # Cleanup on failure
-        _cleanup_failed_job(job_dir, final_mp3, job_id)
-        _cleanup_temp_files(normalized_temp_files, job_id)
-        _cleanup_intermediate(raw_wav, job_id)
-
-        # Update job status to failed
-        error_message = str(exc)[:450]  # Truncate long error messages
-        await job_store.update(
-            job_id,
-            {
-                'status': 'failed',
-                'error': error_message,
-                'completed_at': time.time(),
-                'duration_seconds': duration,
+            'warnings': warnings,
+            'progress': {
+                'phase': 'completed',
+                'segments_completed': segment_count,
+                'segments_total': segment_count,
             },
-        )
+        }
+        while not await update_job(completed, expected_status='processing'):
+            await _check_status()
 
-        # Record metrics for job failure
-        from app.api.routes.metrics import record_job_failed
-
-        record_job_failed()
-
-        # Notify webhook of failure
-        await notify_job_failed(job_id, error_message)
-
-
-def _cleanup_failed_job(job_dir: Path, final_mp3: str, job_id: str) -> None:
-    """
-    Clean up resources after a failed job.
-
-    Args:
-        job_dir: Directory containing chunk files.
-        final_mp3: Path to the (possibly partial) MP3 file.
-        job_id: Job identifier for logging.
-    """
-    # Remove chunk directory
-    try:
-        shutil.rmtree(job_dir, ignore_errors=True)
-    except Exception as cleanup_exc:
-        logger.warning(f'[{job_id}] Cleanup failed: {cleanup_exc}')
-
-    # Remove partial MP3 if it exists
-    try:
-        mp3_path = Path(final_mp3)
-        if mp3_path.exists():
-            mp3_path.unlink(missing_ok=True)
-    except Exception as cleanup_exc:
-        logger.warning(f'[{job_id}] Failed to remove partial MP3: {cleanup_exc}')
-
-
-def _cleanup_temp_files(temp_files: list[str], job_id: str) -> None:
-    """
-    Clean up temporary normalized WAV files.
-
-    Args:
-        temp_files: List of temp file paths to remove.
-        job_id: Job identifier for logging.
-    """
-    for temp_file in temp_files:
-        try:
-            if os.path.exists(temp_file):
-                os.unlink(temp_file)
-        except Exception as exc:
-            logger.warning(f'[{job_id}] Failed to remove temp file {temp_file}: {exc}')
-
-
-def _cleanup_intermediate(path: str, job_id: str) -> None:
-    """
-    Clean up an intermediate file (raw WAV or MP3).
-
-    Args:
-        path: Path to the intermediate file.
-        job_id: Job identifier for logging.
-    """
-    try:
-        if os.path.exists(path):
-            os.unlink(path)
+    except JobDeletedError:
+        if final_mp3 is not None:
+            final_mp3.unlink(missing_ok=True)
+        logger.info('Stopped synthesis for cancelled or removed job "%s"', job_id)
+        return
     except Exception as exc:
-        logger.warning(f'[{job_id}] Failed to remove {path}: {exc}')
+        failed_segments = []
+        if isinstance(exc, ChunkExhaustedError):
+            failed_segments = [exc.chunk_idx]
+            if isinstance(exc, VerificationUnavailableError):
+                failure_code = 'VERIFICATION_UNAVAILABLE'
+                operation = 'A required transcript or acoustic measurement was unavailable'
+            else:
+                failure_code = 'VERIFICATION_FAILED'
+                operation = 'A segment did not pass quality checks after recovery'
+        elif isinstance(exc, InvalidArtifactError):
+            failure_code = 'ARTIFACT_INVALID'
+            operation = exc.message
+        elif isinstance(exc, NarrationError):
+            failure_code = 'NARRATION_FAILED'
+            operation = 'Rewrite failed its completeness check'
+
+        logger.error(
+            'Job "%s" failed with "%s" (%s). Inspect job status before retrying.',
+            job_id,
+            failure_code,
+            type(exc).__name__,
+        )
+        finished = time.time()
+        failed = {
+            'status': 'failed',
+            'text': None,
+            'reference_transcript': None,
+            'error': operation,
+            'error_code': failure_code,
+            'completed_at': finished,
+            'duration_seconds': finished - start_time,
+            'processing_seconds': finished - processing_started if processing_started else None,
+            'warnings': warnings,
+        }
+        if verified and failure_code in ('VERIFICATION_FAILED', 'ARTIFACT_INVALID'):
+            verified_outcome = 'failed'
+        failed['verification'] = verification(verified_outcome, failed_segments)
+        current = await job_store.get(job_id, strict=True)
+        failure_recorded = False
+        if (
+            current
+            and current.get('created_at') == created_at
+            and current.get('status') not in TERMINAL_STATES
+        ):
+            failure_recorded = await update_job(failed, expected_status=current.get('status'))
+            if not failure_recorded:
+                current = await job_store.get(job_id, strict=True)
+        if final_mp3 is not None and (
+            failure_recorded
+            or not current
+            or current.get('created_at') != created_at
+            or current.get('status') in TERMINAL_STATES - {'completed'}
+        ):
+            final_mp3.unlink(missing_ok=True)
+        if failure_recorded:
+            from app.api.routes.metrics import record_job_failed
+
+            record_job_failed()
+            await notify_job_failed(job_id, operation)
+        return
+    finally:
+        if job_dir is not None:
+            engine.uncancel_job(job_id)
+            cleanup_chunk_files(job_dir, job_id)
+
+    from app.api.routes.metrics import record_job_completed
+
+    record_job_completed(duration)
+    logger.info(
+        'Job "%s" completed in %.1f seconds with %d segment(s)', job_id, duration, segment_count
+    )
+    await notify_job_completed(job_id, audio_uri)

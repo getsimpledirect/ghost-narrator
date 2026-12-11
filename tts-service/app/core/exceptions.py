@@ -172,3 +172,11 @@ class ChunkExhaustedError(SynthesisError):
     def __init__(self, message: str, chunk_idx: int) -> None:
         self.chunk_idx = chunk_idx
         super().__init__(message, details=f'chunk_idx={chunk_idx}')
+
+
+class VerificationUnavailableError(ChunkExhaustedError):
+    """A required segment check could not be performed."""
+
+
+class InvalidArtifactError(AudioProcessingError):
+    """The final file is missing, invalid or undecodable."""
