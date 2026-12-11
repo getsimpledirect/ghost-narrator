@@ -234,6 +234,58 @@ def test_standalone_compose_ports_storage_and_readiness(compose, tmp_path):
     assert ENV_TEMPLATE.is_file()
 
 
+def test_standalone_tts_uses_probe_tier(compose, tmp_path, monkeypatch):
+    monkeypatch.setenv("NARRATOR_TIER", "low_vram")
+    env_file = tmp_path / ".env.standalone"
+    assert run_install("--configure-only", "--env-file", env_file).returncode == 0
+    services = compose_config(compose, env_file, "-f", "docker-compose.standalone.yml")[
+        "services"
+    ]
+
+    nvidia_smi = tmp_path / "nvidia-smi"
+    nvidia_smi.write_text("#!/bin/sh\nprintf '24576\\n'\n")
+    nvidia_smi.chmod(0o700)
+    uvicorn = tmp_path / "uvicorn"
+    uvicorn.write_text(
+        "#!/bin/sh\n"
+        'printf "%s\\n" "$HARDWARE_TIER" "$SELECTED_TTS_MODEL"\n'
+    )
+    uvicorn.chmod(0o700)
+    environment = {"PATH": str(tmp_path) + os.pathsep + os.environ["PATH"]}
+    probe = services["hardware-probe"]
+    entrypoint = probe["entrypoint"]
+    probe_script = ROOT / "scripts/init/hardware-probe.sh"
+    probe_command = entrypoint[-1].replace(
+        "/scripts/hardware-probe.sh", shlex.quote(str(probe_script))
+    )
+    result = subprocess.run(
+        [*entrypoint[:-1], probe_command],
+        env={
+            **environment,
+            **probe["environment"],
+            "SHARED_DIR": str(tmp_path),
+        },
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode == 0, result.stderr
+
+    command = services["tts-service"]["command"]
+    startup = command[-1].replace(
+        "/shared/tier.env", shlex.quote(str(tmp_path / "tier.env"))
+    )
+    result = subprocess.run(
+        [*command[:-1], startup],
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["low_vram", "Qwen/Qwen3-TTS-12Hz-0.6B-Base"]
+
+
 @pytest.mark.parametrize("profile, llm", [("cpu", "ollama"), ("gpu", "vllm")])
 def test_legacy_compose_preserves_profiles_volumes_and_callback(
     compose, tmp_path, profile, llm

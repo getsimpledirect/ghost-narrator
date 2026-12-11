@@ -46,7 +46,13 @@ services:
     restart: unless-stopped
     stop_grace_period: 60s
     mem_limit: "${NARRATOR_MEMORY_LIMIT:-12g}"
-    command: ["/bin/sh", "-ec", "umask 077; exec uvicorn app.main:app --host 0.0.0.0 --port 8020 --workers 1 --no-proxy-headers --no-access-log --timeout-graceful-shutdown 50"]
+    command:
+      - /bin/sh
+      - -ec
+      - >-
+        set -a; . /shared/tier.env; set +a; umask 077;
+        exec uvicorn app.main:app --host 0.0.0.0 --port 8020 --workers 1
+        --no-proxy-headers --no-access-log --timeout-graceful-shutdown 50
     ports:
       - "127.0.0.1:${NARRATOR_PORT:-8020}:8020"
     environment:
