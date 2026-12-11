@@ -35,6 +35,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
+from app.domains.voices.provenance import read_reference_provenance
+
 
 @dataclass(frozen=True)
 class VoiceReference:
@@ -101,6 +103,14 @@ class VoiceRegistry:
                 shutil.copyfileobj(original, dest)
         path = snapshot or source
         with path.open('rb') as audio:
+            if profile != 'default':
+                try:
+                    provenance = read_reference_provenance(audio)
+                except ValueError as exc:
+                    raise InvalidReferenceError('Reference provenance failed validation') from exc
+                if provenance is not None:
+                    transcript = provenance.transcript
+            audio.seek(0)
             if validate:
                 from app.domains.voices.validate import validate_reference_wav
 
@@ -120,7 +130,7 @@ class VoiceRegistry:
     def profile_path(self, name: str) -> Path:
         """Return the path where a named profile WAV should be stored."""
         self._validate_name(name)
-        self._profiles_dir.mkdir(parents=True, exist_ok=True)
+        self._profiles_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         return self._profiles_dir / f'{name}.wav'
 
     def list_profiles(self) -> list[str]:

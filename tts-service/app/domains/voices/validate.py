@@ -46,7 +46,7 @@ def validate_reference_wav(path: str | BinaryIO) -> list[str]:
     Checks:
     - File exists and is readable
     - Duration 5–120 s
-    - Noise floor of quiet regions ≤ -55 dBFS
+    - Contains a signal and quiet regions have a noise floor ≤ -55 dBFS
     """
     errors: list[str] = []
 
@@ -72,6 +72,9 @@ def validate_reference_wav(path: str | BinaryIO) -> list[str]:
     except Exception as exc:
         errors.append(f'Cannot read reference WAV ({path}): {exc}')
         return errors
+
+    if not np.any(data):
+        return ['Reference WAV contains no audio signal']
 
     # Noise floor: compute RMS of 50ms frames, take 5th percentile as noise estimate
     frame_size = int(sr * 0.050)
