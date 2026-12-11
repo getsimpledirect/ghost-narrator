@@ -109,6 +109,8 @@ except ValueError:
 
 # Output directory
 OUTPUT_DIR: Final[Path] = Path(os.environ.get('OUTPUT_DIR', '/app/output'))
+ARTIFACT_DIR_NAME: Final[str] = '.artifacts'
+RESERVED_OUTPUT_DIRS: Final[frozenset[str]] = frozenset({'.work', ARTIFACT_DIR_NAME})
 try:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 except (PermissionError, OSError) as exc:

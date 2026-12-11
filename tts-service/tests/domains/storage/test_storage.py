@@ -112,6 +112,29 @@ async def test_local_storage_upload_creates_nested_storage_path(tmp_path):
     assert backend.make_public_url(uri) == 'http://localhost:8020/tts/download/cohere'
 
 
+@pytest.mark.asyncio
+async def test_local_storage_replaces_export_without_changing_open_file(tmp_path):
+    from app.domains.storage import LocalStorageBackend
+
+    first = tmp_path / 'first.mp3'
+    first.write_bytes(b'first audio')
+    second = tmp_path / 'second.mp3'
+    second.write_bytes(b'second audio')
+    output = tmp_path / 'output'
+    backend = LocalStorageBackend(output_dir=output)
+    storage_path = 'previews/shared.mp3'
+
+    await backend.upload(first, 'job1', 'site1', storage_path)
+    export = output / storage_path
+    with export.open('rb') as previous:
+        assert await backend.upload(second, 'job2', 'site1', storage_path) == (
+            'local://previews/shared.mp3'
+        )
+        assert previous.read() == b'first audio'
+    assert export.read_bytes() == b'second audio'
+    assert list(export.parent.iterdir()) == [export]
+
+
 def test_local_storage_make_public_url():
     """Test LocalStorageBackend generates correct public URL."""
     from app.domains.storage import LocalStorageBackend

@@ -26,8 +26,9 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+
 import app.domains.job.tts_job as _tts_job_module
-from app.core.exceptions import SynthesisError
+from app.core.exceptions import JobStoreError, SynthesisError
 from app.domains.job.runner import run_tts_job
 from app.domains.job.tts_job import get_gpu_semaphore
 
@@ -72,7 +73,9 @@ async def test_gpu_semaphore_serializes_concurrent_coroutines(reset_gpu_semaphor
 
 
 @pytest.fixture
-def mock_job_store():
+def mock_job_store(tmp_path, monkeypatch):
+    (tmp_path / '.work').mkdir()
+    monkeypatch.setattr('app.domains.job.tts_job.OUTPUT_DIR', tmp_path)
     with patch('app.domains.job.tts_job.get_job_store') as mock_get_store:
         mock_store = AsyncMock()
         mock_get_store.return_value = mock_store
@@ -103,13 +106,40 @@ def _make_mock_executor():
     # Create a real future that completes immediately
     future = Future()
     future.set_result(None)
-    mock_exec.submit.return_value = future
+
+    def submit(fn, *_args):
+        if getattr(fn, '__name__', None) == 'inspect_mp3':
+            inspected = Future()
+            inspected.set_result((1.0, 100, 'a' * 64))
+            return inspected
+        return future
+
+    mock_exec.submit.side_effect = submit
     return mock_exec
 
 
 @pytest.mark.asyncio
-async def test_run_tts_job_success(mock_job_store, mock_tts_engine, mock_storage_backend):
-    mock_job_store.get.return_value = {'status': 'processing'}
+@pytest.mark.parametrize('completion', ['success', 'write_failed', 'ack_lost', 'cancelled'])
+async def test_run_tts_job_tracks_published_artifact(
+    mock_job_store, mock_tts_engine, mock_storage_backend, completion
+):
+    saved = {'status': 'queued', 'created_at': 123.0}
+    mock_job_store.get.side_effect = lambda *_args, **_kwargs: dict(saved)
+    paths_at_link = []
+
+    def update(_job_id, values, **_kwargs):
+        completing = values.get('status') == 'completed'
+        if completing and completion == 'write_failed':
+            raise JobStoreError('Completion write failed')
+        if completing and completion == 'cancelled':
+            saved['status'] = 'cancelled'
+            raise JobStoreError('Completion write failed after cancellation')
+        saved.update(values)
+        if completing and completion == 'ack_lost':
+            raise JobStoreError('Completion acknowledgement lost')
+        return True
+
+    mock_job_store.update.side_effect = update
 
     job_id = 'test-job-123'
     text = 'Hello world. This is a test.'
@@ -159,6 +189,8 @@ async def test_run_tts_job_success(mock_job_store, mock_tts_engine, mock_storage
         patch.object(Path, 'mkdir'),
         patch.object(Path, 'exists', return_value=True),
         patch.object(Path, 'stat') as mock_stat,
+        patch.object(Path, 'hardlink_to') as link,
+        patch.object(Path, 'unlink') as unlink,
     ):
         mock_audio_segment.from_wav.return_value = MagicMock(duration_seconds=1.0)
         mock_audio_segment.from_file.return_value = MagicMock(duration_seconds=1.0)
@@ -167,15 +199,20 @@ async def test_run_tts_job_success(mock_job_store, mock_tts_engine, mock_storage
         mock_stat.return_value.st_size = 1024 * 1024
         mock_shutil.copy2.return_value = None
         mock_synth.return_value = ('/tmp/single_shot.wav', {'total': 0.0})
+        link.side_effect = lambda _source: paths_at_link.append(saved.get('local_path'))
 
         await run_tts_job(job_id, text, storage_path)
 
-        statuses = [
-            call.args[1].get('status')
-            for call in mock_job_store.update.call_args_list
-            if isinstance(call.args[1], dict)
-        ]
-        assert 'completed' in statuses
+        assert paths_at_link == [saved['local_path']]
+        if completion == 'write_failed':
+            assert saved['status'] == 'failed'
+            unlink.assert_called_once_with(missing_ok=True)
+        elif completion == 'cancelled':
+            assert saved['status'] == 'cancelled'
+            unlink.assert_called_once_with(missing_ok=True)
+        else:
+            assert saved['status'] == 'completed'
+            unlink.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -298,6 +335,7 @@ async def test_run_tts_job_storage_failure_does_not_complete(mock_job_store, moc
         patch.object(Path, 'mkdir'),
         patch.object(Path, 'exists', return_value=True),
         patch.object(Path, 'stat') as mock_stat,
+        patch.object(Path, 'hardlink_to'),
     ):
         mock_audio_segment.from_wav.return_value = MagicMock(duration_seconds=1.0)
         mock_audio_segment.from_file.return_value = MagicMock(duration_seconds=1.0)
@@ -316,6 +354,11 @@ async def test_run_tts_job_storage_failure_does_not_complete(mock_job_store, moc
         ]
         assert 'failed' in statuses
         assert 'completed' not in statuses
+        failing_backend.upload.assert_awaited_once()
+        assert any(
+            call.args[1].get('error_code') == 'STORAGE_UPLOAD_FAILED'
+            for call in mock_job_store.update.call_args_list
+        )
 
 
 @pytest.mark.asyncio
@@ -343,10 +386,10 @@ async def test_run_tts_job_executor_not_initialized(mock_job_store, mock_tts_eng
 
 
 @pytest.mark.asyncio
-async def test_run_tts_job_transitions_through_queued_status(
+async def test_run_tts_job_claims_only_queued_state(
     mock_job_store, mock_tts_engine, mock_storage_backend
 ):
-    """Job must be marked 'queued' before acquiring the GPU slot, 'processing' after."""
+    """Transition to processing must atomically claim a queued job."""
     mock_job_store.get.return_value = {'status': 'processing'}
 
     mock_narration = AsyncMock()
@@ -382,6 +425,7 @@ async def test_run_tts_job_transitions_through_queued_status(
         patch.object(Path, 'mkdir'),
         patch.object(Path, 'exists', return_value=True),
         patch.object(Path, 'stat') as mock_stat,
+        patch.object(Path, 'hardlink_to'),
     ):
         mock_audio_segment.from_wav.return_value = MagicMock(duration_seconds=1.0)
         mock_stat.return_value.st_size = 1024 * 1024
@@ -390,15 +434,13 @@ async def test_run_tts_job_transitions_through_queued_status(
 
         await run_tts_job('test-queued', 'Hello world.', 'audio/test.mp3')
 
-        all_statuses = [
-            call.args[1].get('status')
+        claims = [
+            call
             for call in mock_job_store.update.call_args_list
-            if isinstance(call.args[1], dict) and 'status' in call.args[1]
+            if call.args[1].get('status') == 'processing'
         ]
-        assert 'queued' in all_statuses
-        assert 'processing' in all_statuses
-        # queued must come before processing
-        assert all_statuses.index('queued') < all_statuses.index('processing')
+        assert len(claims) == 1
+        assert claims[0].kwargs['expected_status'] == 'queued'
 
 
 @pytest.mark.asyncio
@@ -472,8 +514,8 @@ def test_quality_check_covers_all_tiers():
     assert 'await _check_segment_consistency(' in src, (
         '_check_segment_consistency not called — HIGH_VRAM tier loses loudness consistency check'
     )
-    assert src.count('require_wer_pass=preserve_source_wording') >= 2, (
-        'source-preserving jobs must fail closed both during the main quality pass '
+    assert src.count('require_wer_pass=verified') >= 2, (
+        'verified jobs must fail closed both during the main quality pass '
         'and after loudness-consistency replacements'
     )
 
@@ -527,8 +569,9 @@ class TestTailConditioningF0Gate:
     def test_tail_not_propagated_when_f0_drifts(self, tmp_path):
         """When segment F0 drifts >3 semitones, tail_voice_path must stay None."""
         # Build a real-ish WAV at a drifted F0 (400 Hz vs 95 Hz reference — >>3 st)
-        import numpy as np
         import wave
+
+        import numpy as np
 
         drift_wav = str(tmp_path / 'drifted.wav')
         sr = 22050

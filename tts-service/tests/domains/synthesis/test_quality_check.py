@@ -21,7 +21,9 @@
 # SOFTWARE.
 
 import asyncio
+import sys
 import wave
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
@@ -282,6 +284,25 @@ class TestQualityCheckBoundary:
             )
 
         assert transcribe.call_count == 2
+
+    @pytest.mark.parametrize(
+        ('language', 'generation'),
+        [
+            ('auto', {'task': 'transcribe'}),
+            ('en', {'task': 'transcribe', 'language': 'en'}),
+            ('fr-CA', {'task': 'transcribe', 'language': 'fr'}),
+        ],
+    )
+    def test_whisper_uses_configured_synthesis_language(self, monkeypatch, language, generation):
+        from app.domains.synthesis import quality_check
+
+        factory = Mock()
+        monkeypatch.setitem(sys.modules, 'transformers', SimpleNamespace(pipeline=factory))
+        monkeypatch.setattr(quality_check, 'TTS_LANGUAGE', language)
+        monkeypatch.setattr(quality_check, '_asr_pipeline', None)
+
+        assert quality_check._get_asr_pipeline() is factory.return_value
+        assert factory.call_args.kwargs['generate_kwargs'] == generation
 
     def test_transcription_retries_one_transient_pipeline_failure(self):
         from app.domains.synthesis.quality_check import _transcribe_wav

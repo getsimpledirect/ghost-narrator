@@ -34,14 +34,42 @@ import json
 import logging
 import time
 from collections import defaultdict
+from pathlib import Path
 from typing import Any, Optional
 
 import redis.asyncio as redis
+from redis.exceptions import WatchError
 
-from app.config import REDIS_JOB_TTL, REDIS_URL
+from app.config import ARTIFACT_DIR_NAME, OUTPUT_DIR, REDIS_JOB_TTL, REDIS_URL
+from app.core.exceptions import JobStoreError
 from app.domains.job.state import MAX_RESUME_ATTEMPTS, TERMINAL_STATES
 
 logger = logging.getLogger(__name__)
+
+
+def remove_local_download(
+    output_dir: Path, job_id: str, local_path: str | None, *, allow_legacy: bool = False
+) -> None:
+    if not local_path:
+        return
+    root = output_dir.resolve()
+    path = Path(local_path)
+    directory = path.parent.resolve()
+    if directory == root and path.name == f'{job_id}.mp3':
+        if allow_legacy:
+            path.unlink(missing_ok=True)
+        return
+    if not (
+        directory == root / ARTIFACT_DIR_NAME
+        and path.name.startswith(f'{job_id}-')
+        and path.suffix == '.mp3'
+    ):
+        raise ValueError('Invalid canonical download path')
+    path.unlink(missing_ok=True)
+
+
+def _matches_fields(job: dict[str, Any], expected: dict[str, Any] | None) -> bool:
+    return not expected or all(job.get(key) == value for key, value in expected.items())
 
 
 class JobStore:
@@ -178,7 +206,7 @@ class JobStore:
                 'expires_at': time.time() + self._memory_job_ttl,
             }
 
-    async def get(self, job_id: str) -> Optional[dict[str, Any]]:
+    async def get(self, job_id: str, *, strict: bool = False) -> Optional[dict[str, Any]]:
         """
         Retrieve job data.
 
@@ -195,6 +223,8 @@ class JobStore:
                     return json.loads(data)
                 return None
             except Exception as exc:
+                if strict:
+                    raise JobStoreError('Job state is temporarily unavailable') from exc
                 logger.error(f'Redis get failed for job {job_id}: {exc}. Checking memory')
                 async with self.lock:
                     self._cleanup_expired_memory_jobs()
@@ -261,11 +291,9 @@ class JobStore:
                 )
                 return created is not None
             except Exception as exc:
-                logger.error(
-                    f'Redis create_if_not_exists failed: {exc}. '
-                    'Using in-memory fallback for this operation (Redis connection preserved)'
-                )
-                # Do NOT permanently disable Redis — this may be a transient error.
+                # SET may have succeeded before the reply was lost. Another
+                # submission has to reconcile against the same authoritative store.
+                raise JobStoreError('Unable to confirm job submission') from exc
 
         async with self.lock:
             if job_id in self.memory_store:
@@ -284,7 +312,15 @@ class JobStore:
             }
             return True
 
-    async def update(self, job_id: str, updates: dict[str, Any]) -> None:
+    async def update(
+        self,
+        job_id: str,
+        updates: dict[str, Any],
+        *,
+        expected_status: str | None = None,
+        expected_created_at: float | None = None,
+        expected_fields: dict[str, Any] | None = None,
+    ) -> bool:
         """
         Update job data atomically.
 
@@ -293,92 +329,113 @@ class JobStore:
             updates: Dictionary of fields to update.
         """
         if not updates:
-            return
+            return False
 
         serializable_updates = self._make_serializable(updates)
 
         if self.use_redis and self.redis_client:
             try:
-                # Redis doesn't have a direct JSON merge command in standard Redis (without RedisJSON module)
-                # But we are storing the whole dict as a JSON string.
-                # To make it atomic without RedisJSON, we should ideally use a Lua script.
-                lua_script = """
-                local data = redis.call('GET', KEYS[1])
-                if data then
-                    local ok, decoded = pcall(cjson.decode, data)
-                    if not ok then
-                        return -1
-                    end
-                    local updates = cjson.decode(ARGV[1])
-                    for k, v in pairs(updates) do
-                        decoded[k] = v
-                    end
-                    redis.call('SET', KEYS[1], cjson.encode(decoded))
-                    redis.call('EXPIRE', KEYS[1], ARGV[2])
-                    return 1
-                end
-                return 0
-                """
-
-                result = await self.redis_client.eval(
-                    lua_script,
-                    1,
-                    f'job:{job_id}',
-                    json.dumps(serializable_updates, default=str),
-                    REDIS_JOB_TTL,
-                )
-
-                if result == 1:
-                    return
-                elif result == -1:
-                    logger.warning(
-                        f'Redis Lua script failed to decode JSON for job {job_id}, '
-                        'falling back to memory store'
-                    )
-                else:
-                    logger.warning(f'Cannot update non-existent job in Redis: {job_id}')
-                    return
+                key = f'job:{job_id}'
+                # Merge with Python JSON so Redis Lua cannot turn empty JSON
+                # arrays in verification evidence into objects.
+                for _ in range(5):
+                    try:
+                        async with self.redis_client.pipeline() as pipe:
+                            await pipe.watch(key)
+                            data = await pipe.get(key)
+                            if data is None:
+                                return False
+                            decoded = json.loads(data)
+                            if (
+                                (
+                                    expected_status is not None
+                                    and decoded.get('status') != expected_status
+                                )
+                                or (
+                                    expected_created_at is not None
+                                    and decoded.get('created_at') != expected_created_at
+                                )
+                                or not _matches_fields(decoded, expected_fields)
+                            ):
+                                return False
+                            decoded.update(serializable_updates)
+                            pipe.multi()
+                            pipe.set(key, json.dumps(decoded, default=str), ex=REDIS_JOB_TTL)
+                            await pipe.execute()
+                            return True
+                    except WatchError:
+                        continue
+                raise JobStoreError('Job state changed repeatedly')
             except Exception as exc:
+                if (
+                    expected_status is not None
+                    or expected_created_at is not None
+                    or expected_fields is not None
+                ):
+                    raise JobStoreError('Unable to confirm job state transition') from exc
                 logger.error(
                     f'Redis update failed: {exc}. Falling back to non-atomic memory update'
                 )
                 # Fallback to in-memory
 
         async with self.lock:
+            self._cleanup_expired_memory_jobs()
             entry = self.memory_store.get(job_id)
             if entry is None:
                 logger.warning(f'Cannot update non-existent job in memory: {job_id}')
-                return
-            job_data = entry if isinstance(entry, dict) and 'data' in entry else entry
-            if isinstance(entry, dict) and 'data' in entry:
-                job_data = entry['data']
+                return False
+            job_data = entry.get('data', entry)
+            if (
+                (expected_status is not None and job_data.get('status') != expected_status)
+                or (
+                    expected_created_at is not None
+                    and job_data.get('created_at') != expected_created_at
+                )
+                or not _matches_fields(job_data, expected_fields)
+            ):
+                return False
             job_data.update(serializable_updates)
             self.memory_store[job_id] = {
                 'data': job_data,
                 'expires_at': time.time() + self._memory_job_ttl,
             }
+            return True
 
-    async def delete(self, job_id: str) -> bool:
-        """
-        Delete a job from the store.
-
-        Args:
-            job_id: The unique job identifier.
-
-        Returns:
-            True if job was deleted, False if it didn't exist.
-        """
+    async def delete(self, job_id: str, *, expected_fields: dict[str, Any] | None = None) -> bool:
+        """Delete a job, optionally verifying its identity atomically."""
         if self.use_redis and self.redis_client:
             try:
-                result = await self.redis_client.delete(f'job:{job_id}')
-                return bool(result)
+                key = f'job:{job_id}'
+                if expected_fields is None:
+                    return bool(await self.redis_client.delete(key))
+                for _ in range(5):
+                    try:
+                        async with self.redis_client.pipeline() as pipe:
+                            await pipe.watch(key)
+                            data = await pipe.get(key)
+                            if data is None or not _matches_fields(
+                                json.loads(data), expected_fields
+                            ):
+                                return False
+                            pipe.multi()
+                            pipe.delete(key)
+                            result = await pipe.execute()
+                            return bool(result[0])
+                    except WatchError:
+                        continue
+                raise JobStoreError('Job state changed repeatedly')
             except Exception as exc:
+                if expected_fields is not None:
+                    raise JobStoreError('Unable to confirm job deletion') from exc
                 logger.error(f'Redis delete failed for job {job_id}: {exc}. Deleting from memory')
-                async with self.lock:
-                    return self.memory_store.pop(job_id, None) is not None
 
         async with self.lock:
-            return self.memory_store.pop(job_id, None) is not None
+            self._cleanup_expired_memory_jobs()
+            entry = self.memory_store.get(job_id)
+            if entry is None or not _matches_fields(entry.get('data', entry), expected_fields):
+                return False
+            del self.memory_store[job_id]
+            return True
 
     async def list_all(self) -> dict[str, dict[str, Any]]:
         """
@@ -511,15 +568,20 @@ async def _mark_orphaned(
     try:
         existing = await job_store.get(job_id) or {}
         started_at = existing.get('started_at') or existing.get('created_at') or time.time()
-        await job_store.update(
-            job_id,
-            {
-                'status': 'failed',
-                'error': reason,
-                'completed_at': time.time(),
-                'duration_seconds': time.time() - started_at,
-            },
-        )
+        verification = existing.get('verification')
+        updates = {
+            'status': 'failed',
+            'text': None,
+            'reference_transcript': None,
+            'error': reason,
+            'error_code': 'JOB_INTERRUPTED',
+            'processing_seconds': time.time() - started_at if existing.get('started_at') else None,
+            'completed_at': time.time(),
+            'duration_seconds': time.time() - started_at,
+        }
+        if verification and verification.get('mode') == 'verified':
+            updates['verification'] = {**verification, 'status': 'unavailable'}
+        await job_store.update(job_id, updates, expected_status=original_status)
     except Exception as exc:
         logger.warning('Failed to mark orphan %s (was %s): %s', job_id, original_status, exc)
 
@@ -530,20 +592,12 @@ async def _scheduled_resume(
     gcs_object_path: str,
     site_slug: str,
     preserve_source_wording: bool,
-    ready_event: asyncio.Event,
 ) -> None:
-    """Wait for the TTS engine to be ready, then run the resumed job.
-
-    run_tts_job() has its own engine-ready wait with a 60 s timeout. On a
-    cold start where the model load takes ~60-65 s, mass-resuming N jobs
-    would have all N independently hitting the timeout simultaneously.
-    Awaiting ready_event here lets all resumed jobs proceed past the
-    internal wait immediately once the engine signals ready.
-    """
+    """Run a recovered job with the persisted inputs."""
     # Local import to avoid circular: store -> tts_job -> ... -> store.
     from app.domains.job.runner import run_tts_job
 
-    await ready_event.wait()
+    # The runner owns the bounded wait for model readiness.
     await run_tts_job(
         job_id,
         text,
@@ -584,12 +638,33 @@ async def reap_orphaned_jobs(job_store: JobStore) -> dict[str, int]:
     if not jobs:
         return {}
 
-    # Defer engine-ready event lookup until we know we have at least one
-    # queued job to resume. Avoids touching the engine module unless needed.
-    ready_event: Optional[asyncio.Event] = None
-
     for job_id, job_data in jobs.items():
         status = job_data.get('status')
+        if status == 'cancelled' and job_data.get('local_path'):
+            try:
+                await asyncio.to_thread(
+                    remove_local_download, OUTPUT_DIR, job_id, job_data['local_path']
+                )
+            except (OSError, ValueError):
+                logger.error(
+                    'Unable to clean up the cancelled download for job "%s". Retry cancellation.',
+                    job_id,
+                )
+            continue
+        if status == 'deleted' and (token := job_data.get('cleanup_token')):
+            # Startup runs after the former worker has exited. Make its
+            # interrupted cleanup retryable without releasing a newer claim.
+            try:
+                if await job_store.update(
+                    job_id,
+                    {'cleanup_token': None},
+                    expected_status='deleted',
+                    expected_fields={'cleanup_token': token},
+                ):
+                    counts['released_cleanup_claims'] += 1
+            except JobStoreError:
+                logger.warning('Unable to release cleanup claim for job "%s".', job_id)
+            continue
         if not status or status in TERMINAL_STATES:
             continue
 
@@ -613,6 +688,16 @@ async def reap_orphaned_jobs(job_store: JobStore) -> dict[str, int]:
                 counts['failed_legacy_queued'] += 1
                 continue
 
+            if not job_data.get('voice_reference_id'):
+                await _mark_orphaned(
+                    job_store,
+                    job_id,
+                    status,
+                    reason='Legacy queued job has no pinned voice reference. Submit with a new job ID.',
+                )
+                counts['failed_voice_unbound'] += 1
+                continue
+
             if resume_count >= MAX_RESUME_ATTEMPTS:
                 await _mark_orphaned(
                     job_store,
@@ -624,7 +709,10 @@ async def reap_orphaned_jobs(job_store: JobStore) -> dict[str, int]:
                 continue
 
             try:
-                await job_store.update(job_id, {'resume_count': resume_count + 1})
+                if not await job_store.update(
+                    job_id, {'resume_count': resume_count + 1}, expected_status='queued'
+                ):
+                    continue
             except Exception as exc:
                 logger.warning(
                     'Failed to bump resume_count for %s; skipping resume: %s',
@@ -634,12 +722,6 @@ async def reap_orphaned_jobs(job_store: JobStore) -> dict[str, int]:
                 counts['failed_resume_count_update'] += 1
                 continue
 
-            if ready_event is None:
-                # Local import to avoid circular dependency at module load.
-                from app.core.tts_engine import get_engine_ready_event
-
-                ready_event = get_engine_ready_event()
-
             asyncio.create_task(
                 _scheduled_resume(
                     job_id,
@@ -647,7 +729,6 @@ async def reap_orphaned_jobs(job_store: JobStore) -> dict[str, int]:
                     gcs_path,
                     site_slug,
                     preserve_source_wording,
-                    ready_event,
                 ),
                 name=f'resume-{job_id}',
             )
