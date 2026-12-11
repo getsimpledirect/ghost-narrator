@@ -227,7 +227,9 @@ async def test_named_only_exact_verified_download_and_idempotency(narrator, monk
     assert len(response.content) == artifact['size_bytes']
     assert hashlib.sha256(response.content).hexdigest() == artifact['sha256']
     # A same-length replacement must fail the digest check, too.
-    (narrator.output / 'alpha-job.mp3').write_bytes(b'X' * artifact['size_bytes'])
+    Path((await narrator.store.get('alpha-job'))['local_path']).write_bytes(
+        b'X' * artifact['size_bytes']
+    )
     bad = await client.get(artifact['download_url'])
     assert bad.status_code == 410 and bad.json()['detail']['code'] == 'ARTIFACT_INTEGRITY_FAILED'
 
@@ -598,3 +600,123 @@ async def test_loudness_regeneration_keeps_reference_and_rechecks_wer(narrator, 
     assert job['verification']['word_error_rate'] == 0
     assert transcriptions.count(1) > transcriptions.count(0)
     assert {prompt for _, prompt in narrator.model.calls} == {217}
+
+
+@pytest.mark.parametrize('byte_range', [None, 'bytes=3-10'])
+async def test_download_serves_the_verified_file_after_replacement(narrator, byte_range):
+    await upload(narrator.http, 'alpha', 143)
+    await submit(narrator.http, 'verified-handle')
+    stored = await narrator.store.get('verified-handle')
+    artifact_path = Path(stored['local_path'])
+    verified_bytes = artifact_path.read_bytes()
+    substitute = artifact_path.with_suffix('.substitute')
+    substitute.write_bytes(b'x' * len(verified_bytes))
+
+    async def replace_after_response_start(scope, receive, send):
+        async def send_and_replace(message):
+            if message['type'] == 'http.response.start':
+                substitute.replace(artifact_path)
+            await send(message)
+
+        await main.app(scope, receive, send_and_replace)
+
+    transport = httpx.ASGITransport(app=replace_after_response_start)
+    async with httpx.AsyncClient(
+        transport=transport, base_url='http://test', headers=AUTH
+    ) as client:
+        headers = {'Range': byte_range} if byte_range else {}
+        response = await client.get('/tts/download/verified-handle', headers=headers)
+
+    assert response.headers['etag'] == '"' + stored['artifact']['sha256'] + '"'
+    assert response.status_code == (206 if byte_range else 200)
+    assert response.content == (verified_bytes[3:11] if byte_range else verified_bytes)
+
+
+async def test_terminal_cleanup_is_exclusive_and_cannot_delete_a_reused_id(narrator, monkeypatch):
+    client = narrator.http
+    await upload(client, 'alpha', 143)
+    await submit(client, 'reuse-after-delete')
+    original = await narrator.store.get('reuse-after-delete')
+    original_path = Path(original['local_path'])
+    cleanup_started = asyncio.Event()
+    finish_cleanup = asyncio.Event()
+    run_in_threadpool = tts.run_in_threadpool
+    cleanup_calls = []
+
+    async def hold_old_cleanup(function, *args, **kwargs):
+        if function is tts._remove_local_download:
+            cleanup_calls.append(args)
+            if len(cleanup_calls) == 1:
+                cleanup_started.set()
+                await finish_cleanup.wait()
+        return await run_in_threadpool(function, *args, **kwargs)
+
+    monkeypatch.setattr(tts, 'run_in_threadpool', hold_old_cleanup)
+    first = asyncio.create_task(client.delete('/tts/reuse-after-delete'))
+    try:
+        await asyncio.wait_for(cleanup_started.wait(), 5)
+        duplicate = await client.delete('/tts/reuse-after-delete')
+        assert duplicate.status_code == 409
+        assert duplicate.json()['detail']['code'] == 'JOB_STATE_CONFLICT'
+        # Represent expiry/eviction while old filesystem cleanup is suspended.
+        assert await narrator.store.delete('reuse-after-delete')
+        await submit(client, 'reuse-after-delete')
+        replacement = await narrator.store.get('reuse-after-delete')
+        assert replacement['status'] == 'completed'
+        replacement_path = Path(replacement['local_path'])
+        assert replacement_path != original_path
+    finally:
+        finish_cleanup.set()
+        old_response = await asyncio.wait_for(first, 5)
+
+    assert old_response.status_code == 409
+    assert len(cleanup_calls) == 1
+    assert not original_path.exists()
+    assert replacement_path.is_file()
+    assert (await narrator.store.get('reuse-after-delete'))['created_at'] == replacement[
+        'created_at'
+    ]
+    response = await client.get('/tts/download/reuse-after-delete')
+    assert response.status_code == 200
+    assert hashlib.sha256(response.content).hexdigest() == replacement['artifact']['sha256']
+
+
+async def test_local_exports_cannot_overwrite_verified_downloads(narrator):
+    client = narrator.http
+    await upload(client, 'alpha', 143)
+    await upload(client, 'beta', 217)
+    await submit(client, 'protected-audio')
+    original = await narrator.store.get('protected-audio')
+    assert Path(original['local_path']).parent.name == '.artifacts'
+
+    await submit(client, 'other-audio', voice_profile='beta', storage_path='protected-audio.mp3')
+    assert (await status(client, 'other-audio'))['status'] == 'completed'
+    assert (narrator.output / 'protected-audio.mp3').is_file()
+    response = await client.get('/tts/download/protected-audio')
+    assert hashlib.sha256(response.content).hexdigest() == original['artifact']['sha256']
+
+    reserved = await submit(client, 'reserved-location', storage_path='.artifacts/reserved.mp3')
+    assert reserved.status_code == 400
+    assert reserved.json()['detail']['code'] == 'STORAGE_PATH_INVALID'
+
+
+async def test_legacy_flat_download_and_terminal_delete(narrator):
+    await upload(narrator.http, 'alpha', 143)
+    await submit(narrator.http, 'modern-source')
+    source = await narrator.store.get('modern-source')
+    audio = Path(source['local_path']).read_bytes()
+    legacy_path = narrator.output / 'legacy-flat.mp3'
+    legacy_path.write_bytes(audio)
+    await narrator.store.set('legacy-flat', {'status': 'completed', 'local_path': str(legacy_path)})
+
+    response = await narrator.http.get('/tts/download/legacy-flat', headers={'Range': 'bytes=2-7'})
+    assert response.status_code == 206
+    assert response.content == audio[2:8]
+    cancelled = await narrator.http.delete('/tts/legacy-flat?cancel_only=true')
+    assert cancelled.status_code == 409
+    assert legacy_path.is_file()
+    deleted = await narrator.http.delete('/tts/legacy-flat')
+    assert deleted.status_code == 200
+    assert deleted.json()['status'] == 'deleted'
+    assert not legacy_path.exists()
+    assert await narrator.store.get('legacy-flat') is None

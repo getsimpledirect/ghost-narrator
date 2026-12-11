@@ -63,6 +63,13 @@ class LocalStorageBackend(StorageBackend):
         else:
             dest = self._output_dir / f'{job_id}.mp3'
 
+        from app.config import RESERVED_OUTPUT_DIRS
+
+        root = self._output_dir.resolve()
+        relative = dest.resolve().relative_to(root)
+        if relative.parts and relative.parts[0].casefold() in RESERVED_OUTPUT_DIRS:
+            raise ValueError('Storage path belongs to a reserved output directory')
+
         dest.parent.mkdir(parents=True, exist_ok=True)
         if local_path != dest:
             shutil.copy2(local_path, dest)

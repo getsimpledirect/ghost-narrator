@@ -28,14 +28,19 @@ Endpoints for text-to-speech generation, job status, and audio download.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
+import os
+import stat
 import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, BinaryIO, Optional
 
+import anyio
 from fastapi import (
     APIRouter,
     BackgroundTasks,
@@ -47,14 +52,17 @@ from fastapi import (
 from fastapi import Path as FastApiPath
 from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
+from starlette.types import Receive, Scope, Send
 
 from app.api.dependencies import AUTH_ERROR_RESPONSES, api_error, require_api_key
 from app.config import (
+    ARTIFACT_DIR_NAME,
     GCS_AUDIO_PREFIX,
     MAX_JOB_ID_LENGTH,
     MAX_TEXT_LENGTH,
     N8N_CALLBACK_URL,
     OUTPUT_DIR,
+    RESERVED_OUTPUT_DIRS,
     VALID_JOB_ID_PATTERN,
 )
 from app.core.exceptions import InvalidArtifactError, JobStoreError
@@ -243,9 +251,10 @@ async def generate(
     mode = request.verification_mode or (
         'unverified' if legacy_narration and not preserve_source_wording else 'verified'
     )
-    if request.storage_path and Path(request.storage_path).parts[:1] == ('.work',):
-        raise api_error(400, 'STORAGE_PATH_INVALID', 'Storage path is reserved')
     gcs_object_path = request.storage_path or f'{GCS_AUDIO_PREFIX}/{site_slug}/{job_id}.mp3'
+    path_parts = Path(gcs_object_path).parts
+    if path_parts and path_parts[0].casefold() in RESERVED_OUTPUT_DIRS:
+        raise api_error(400, 'STORAGE_PATH_INVALID', 'Storage path is reserved')
     input_sha256 = hashlib.sha256(request.text.encode('utf-8')).hexdigest()
     fingerprint_payload = [
         input_sha256,
@@ -399,35 +408,65 @@ async def download(
     if not file_path.is_relative_to(OUTPUT_DIR.resolve()):
         raise api_error(410, 'ARTIFACT_UNAVAILABLE', 'Audio file is no longer available')
 
-    def check_file() -> None:
-        with file_path.open('rb') as audio:
-            size = file_path.stat().st_size
-            if not artifact and size:
-                from app.domains.synthesis.quality import inspect_mp3
-
-                inspect_mp3(file_path)
-            if size == 0 or (
-                artifact
-                and (
-                    size != artifact['size_bytes']
-                    or hashlib.file_digest(audio, 'sha256').hexdigest() != artifact['sha256']
-                )
-            ):
-                raise ValueError('Artifact integrity check failed')
-
     try:
-        await run_in_threadpool(check_file)
+        return await run_in_threadpool(_verified_download, file_path, job_id, artifact)
     except OSError as exc:
         raise api_error(410, 'ARTIFACT_UNAVAILABLE', 'Audio file is no longer available') from exc
     except (ValueError, InvalidArtifactError) as exc:
         raise api_error(410, 'ARTIFACT_INTEGRITY_FAILED', str(exc)) from exc
 
-    return FileResponse(
-        file_path,
-        media_type='audio/mpeg',
-        filename=f'{job_id}.mp3',
-        headers={'ETag': '"' + artifact['sha256'] + '"'} if artifact else None,
-    )
+
+class _ArtifactDownload(FileResponse):
+    def __init__(self, audio: BinaryIO, **kwargs):
+        self._audio = audio
+        # Older Starlette versions open self.path directly. The descriptor
+        # path still binds that open to the already verified inode.
+        super().__init__(f'/dev/fd/{audio.fileno()}', **kwargs)
+
+    @asynccontextmanager
+    async def _open_file(self):
+        yield anyio.wrap_file(self._audio)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # The server must consume the file before this response closes it.
+        extensions = dict(scope.get('extensions', {}))
+        extensions.pop('http.response.pathsend', None)
+        try:
+            await super().__call__({**scope, 'extensions': extensions}, receive, send)
+        finally:
+            self._audio.close()
+
+
+def _verified_download(
+    file_path: Path, job_id: str, artifact: dict[str, Any] | None
+) -> FileResponse:
+    def open_regular(path: str, flags: int) -> int:
+        return os.open(path, flags | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+
+    audio = open(file_path, 'rb', opener=open_regular)
+    try:
+        info = os.fstat(audio.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+            raise ValueError('Artifact integrity check failed')
+        if artifact:
+            checksum = hashlib.file_digest(audio, 'sha256').hexdigest()
+            if info.st_size != artifact['size_bytes'] or checksum != artifact['sha256']:
+                raise ValueError('Artifact integrity check failed')
+        else:
+            from app.domains.synthesis.quality import inspect_mp3
+
+            _, _, checksum = inspect_mp3(audio)
+        audio.seek(0)
+        return _ArtifactDownload(
+            audio,
+            stat_result=info,
+            media_type='audio/mpeg',
+            filename=f'{job_id}.mp3',
+            headers={'ETag': '"' + checksum + '"'},
+        )
+    except BaseException:
+        audio.close()
+        raise
 
 
 @router.post(
@@ -489,7 +528,12 @@ async def resume_job(
 
 
 async def _transition_job(
-    job_store, job_id: str, job: dict[str, Any], updates: dict[str, Any]
+    job_store,
+    job_id: str,
+    job: dict[str, Any],
+    updates: dict[str, Any],
+    *,
+    expected_fields: dict[str, Any] | None = None,
 ) -> None:
     try:
         changed = await job_store.update(
@@ -497,6 +541,7 @@ async def _transition_job(
             updates,
             expected_status=job['status'],
             expected_created_at=job.get('created_at'),
+            expected_fields=expected_fields,
         )
     except JobStoreError as exc:
         raise api_error(
@@ -554,21 +599,69 @@ async def delete_job(
 
     if cancel_only:
         raise api_error(409, 'JOB_STATE_CONFLICT', 'Job already finished')
-    if status != 'deleted':
-        await _transition_job(job_store, job_id, job, {'status': 'deleted'})
-    try:
-        await run_in_threadpool(_remove_local_download, job_id)
-    except OSError as exc:
-        raise api_error(
-            503, 'ARTIFACT_DELETE_FAILED', 'Unable to remove the local download'
-        ) from exc
-    if not await job_store.delete(job_id):
-        raise api_error(503, 'JOB_STORE_UNAVAILABLE', 'Unable to confirm job deletion')
+    cleanup_token = uuid.uuid4().hex
+    claim = {
+        'status': 'deleted',
+        'created_at': job.get('created_at'),
+        'cleanup_token': cleanup_token,
+    }
+    await _transition_job(
+        job_store,
+        job_id,
+        job,
+        {'status': 'deleted', 'cleanup_token': cleanup_token},
+        expected_fields={'cleanup_token': None},
+    )
+    # An HTTP disconnect must not release the claim while filesystem
+    # cleanup is still in progress.
+    await asyncio.shield(_finish_terminal_delete(job_store, job_id, job.get('local_path'), claim))
     return {'job_id': job_id, 'status': 'deleted', 'message': f"Job '{job_id}' deleted"}
 
 
-def _remove_local_download(job_id: str) -> None:
-    (OUTPUT_DIR / f'{job_id}.mp3').unlink(missing_ok=True)
+async def _finish_terminal_delete(
+    job_store, job_id: str, local_path: str | None, claim: dict[str, Any]
+) -> None:
+    removed = False
+    try:
+        try:
+            await run_in_threadpool(_remove_local_download, job_id, local_path)
+        except (OSError, ValueError) as exc:
+            raise api_error(
+                503, 'ARTIFACT_DELETE_FAILED', 'Unable to remove the local download'
+            ) from exc
+        try:
+            removed = await job_store.delete(job_id, expected_fields=claim)
+        except JobStoreError as exc:
+            raise api_error(503, 'JOB_STORE_UNAVAILABLE', 'Unable to confirm job deletion') from exc
+        if not removed:
+            raise api_error(
+                409, 'JOB_STATE_CONFLICT', 'Job state changed. Poll status before retrying.'
+            )
+    finally:
+        if not removed:
+            try:
+                await job_store.update(job_id, {'cleanup_token': None}, expected_fields=claim)
+            except JobStoreError:
+                logger.error(
+                    'Unable to release cleanup claim for job "%s". Inspect job state.', job_id
+                )
+
+
+def _remove_local_download(job_id: str, local_path: str | None) -> None:
+    if not local_path:
+        return
+    root = OUTPUT_DIR.resolve()
+    path = Path(local_path)
+    directory = path.parent.resolve()
+    legacy = directory == root and path.name == f'{job_id}.mp3'
+    private = (
+        directory == root / ARTIFACT_DIR_NAME
+        and path.name.startswith(f'{job_id}-')
+        and path.suffix == '.mp3'
+    )
+    if not (legacy or private):
+        raise ValueError('Invalid canonical download path')
+    path.unlink(missing_ok=True)
 
 
 # Default page size for /tts/jobs when the caller doesn't pass `?limit=`.
@@ -607,6 +700,7 @@ _DURABLE_INPUT_FIELDS: tuple[str, ...] = (
     'request_sha256',
     'paused_from',
     'local_path',
+    'cleanup_token',
 )
 
 

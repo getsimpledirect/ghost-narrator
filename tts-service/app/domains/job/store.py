@@ -46,6 +46,10 @@ from app.domains.job.state import MAX_RESUME_ATTEMPTS, TERMINAL_STATES
 logger = logging.getLogger(__name__)
 
 
+def _matches_fields(job: dict[str, Any], expected: dict[str, Any] | None) -> bool:
+    return not expected or all(job.get(key) == value for key, value in expected.items())
+
+
 class JobStore:
     """
     Abstraction layer for job storage with Redis primary and in-memory fallback.
@@ -293,6 +297,7 @@ class JobStore:
         *,
         expected_status: str | None = None,
         expected_created_at: float | None = None,
+        expected_fields: dict[str, Any] | None = None,
     ) -> bool:
         """
         Update job data atomically.
@@ -320,11 +325,15 @@ class JobStore:
                                 return False
                             decoded = json.loads(data)
                             if (
-                                expected_status is not None
-                                and decoded.get('status') != expected_status
-                            ) or (
-                                expected_created_at is not None
-                                and decoded.get('created_at') != expected_created_at
+                                (
+                                    expected_status is not None
+                                    and decoded.get('status') != expected_status
+                                )
+                                or (
+                                    expected_created_at is not None
+                                    and decoded.get('created_at') != expected_created_at
+                                )
+                                or not _matches_fields(decoded, expected_fields)
                             ):
                                 return False
                             decoded.update(serializable_updates)
@@ -336,7 +345,11 @@ class JobStore:
                         continue
                 raise JobStoreError('Job state changed repeatedly')
             except Exception as exc:
-                if expected_status is not None or expected_created_at is not None:
+                if (
+                    expected_status is not None
+                    or expected_created_at is not None
+                    or expected_fields is not None
+                ):
                     raise JobStoreError('Unable to confirm job state transition') from exc
                 logger.error(
                     f'Redis update failed: {exc}. Falling back to non-atomic memory update'
@@ -350,9 +363,13 @@ class JobStore:
                 logger.warning(f'Cannot update non-existent job in memory: {job_id}')
                 return False
             job_data = entry.get('data', entry)
-            if (expected_status is not None and job_data.get('status') != expected_status) or (
-                expected_created_at is not None
-                and job_data.get('created_at') != expected_created_at
+            if (
+                (expected_status is not None and job_data.get('status') != expected_status)
+                or (
+                    expected_created_at is not None
+                    and job_data.get('created_at') != expected_created_at
+                )
+                or not _matches_fields(job_data, expected_fields)
             ):
                 return False
             job_data.update(serializable_updates)
@@ -362,27 +379,41 @@ class JobStore:
             }
             return True
 
-    async def delete(self, job_id: str) -> bool:
-        """
-        Delete a job from the store.
-
-        Args:
-            job_id: The unique job identifier.
-
-        Returns:
-            True if job was deleted, False if it didn't exist.
-        """
+    async def delete(self, job_id: str, *, expected_fields: dict[str, Any] | None = None) -> bool:
+        """Delete a job, optionally verifying its identity atomically."""
         if self.use_redis and self.redis_client:
             try:
-                result = await self.redis_client.delete(f'job:{job_id}')
-                return bool(result)
+                key = f'job:{job_id}'
+                if expected_fields is None:
+                    return bool(await self.redis_client.delete(key))
+                for _ in range(5):
+                    try:
+                        async with self.redis_client.pipeline() as pipe:
+                            await pipe.watch(key)
+                            data = await pipe.get(key)
+                            if data is None or not _matches_fields(
+                                json.loads(data), expected_fields
+                            ):
+                                return False
+                            pipe.multi()
+                            pipe.delete(key)
+                            result = await pipe.execute()
+                            return bool(result[0])
+                    except WatchError:
+                        continue
+                raise JobStoreError('Job state changed repeatedly')
             except Exception as exc:
+                if expected_fields is not None:
+                    raise JobStoreError('Unable to confirm job deletion') from exc
                 logger.error(f'Redis delete failed for job {job_id}: {exc}. Deleting from memory')
-                async with self.lock:
-                    return self.memory_store.pop(job_id, None) is not None
 
         async with self.lock:
-            return self.memory_store.pop(job_id, None) is not None
+            self._cleanup_expired_memory_jobs()
+            entry = self.memory_store.get(job_id)
+            if entry is None or not _matches_fields(entry.get('data', entry), expected_fields):
+                return False
+            del self.memory_store[job_id]
+            return True
 
     async def list_all(self) -> dict[str, dict[str, Any]]:
         """
@@ -587,6 +618,20 @@ async def reap_orphaned_jobs(job_store: JobStore) -> dict[str, int]:
 
     for job_id, job_data in jobs.items():
         status = job_data.get('status')
+        if status == 'deleted' and (token := job_data.get('cleanup_token')):
+            # Startup runs after the former worker has exited. Make its
+            # interrupted cleanup retryable without releasing a newer claim.
+            try:
+                if await job_store.update(
+                    job_id,
+                    {'cleanup_token': None},
+                    expected_status='deleted',
+                    expected_fields={'cleanup_token': token},
+                ):
+                    counts['released_cleanup_claims'] += 1
+            except JobStoreError:
+                logger.warning('Unable to release cleanup claim for job "%s".', job_id)
+            continue
         if not status or status in TERMINAL_STATES:
             continue
 

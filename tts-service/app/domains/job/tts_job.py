@@ -45,6 +45,7 @@ from typing import Optional
 from pydub import AudioSegment as _AudioSegment
 
 from app.config import (
+    ARTIFACT_DIR_NAME,
     MAX_JOB_DURATION_SECONDS,
     MP3_BITRATE,
     OUTPUT_DIR,
@@ -154,7 +155,7 @@ async def run_tts_job(
     processing_started = None
     loop = asyncio.get_running_loop()
     job_dir = None
-    final_mp3 = OUTPUT_DIR / f'{job_id}.mp3'
+    final_mp3 = None
     job_store = get_job_store()
     executor = get_executor()
     initial = await job_store.get(job_id, strict=True)
@@ -189,7 +190,6 @@ async def run_tts_job(
     operation = 'Service could not complete synthesis'
     segment_count = 0
     verified_outcome = 'unavailable' if verified else 'skipped'
-    published = False
 
     def verification(status: str, failed_segments: list[int] | None = None) -> dict:
         report = evidence.report()
@@ -717,8 +717,11 @@ async def run_tts_job(
             raise StorageUploadError('Storage backend returned no artifact location')
 
         await _check_status()
-        staged_mp3.replace(final_mp3)
-        published = True
+        artifact_dir = OUTPUT_DIR / ARTIFACT_DIR_NAME
+        artifact_dir.mkdir(mode=0o700, exist_ok=True)
+        published_path = artifact_dir / f'{job_dir.name}.mp3'
+        published_path.hardlink_to(staged_mp3)
+        final_mp3 = published_path
         finished = time.time()
         duration = finished - processing_started
         completed = {
@@ -750,7 +753,7 @@ async def run_tts_job(
             await _check_status()
 
     except JobDeletedError:
-        if published:
+        if final_mp3 is not None:
             final_mp3.unlink(missing_ok=True)
         logger.info('Stopped synthesis for cancelled or removed job "%s"', job_id)
         return

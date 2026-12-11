@@ -31,8 +31,11 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import subprocess
+from contextlib import nullcontext
 from pathlib import Path
+from typing import BinaryIO
 
 from app.config import TARGET_LUFS
 
@@ -59,43 +62,49 @@ def apply_final_mastering(input_path: str, output_path: str) -> bool:
     return success
 
 
-def inspect_mp3(path: Path) -> tuple[float, int, str]:
+def inspect_mp3(path: Path | BinaryIO) -> tuple[float, int, str]:
     """Fully decode an MP3 and return decoded seconds, byte length and SHA-256."""
     from app.core.exceptions import InvalidArtifactError
 
     try:
-        size = path.stat().st_size
-        if size <= 0:
-            raise InvalidArtifactError('Generated MP3 is empty')
-        result = subprocess.run(
-            [
-                'ffmpeg',
-                '-nostdin',
-                '-v',
-                'error',
-                '-xerror',
-                '-progress',
-                'pipe:1',
-                '-f',
-                'mp3',
-                '-i',
-                str(path),
-                '-map',
-                '0:a:0',
-                '-f',
-                'null',
-                '-',
-            ],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=True,
-        )
-        progress = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
-        duration = int(progress['out_time_us']) / 1_000_000
-        if duration <= 0 or progress.get('progress') != 'end':
-            raise InvalidArtifactError('Generated MP3 has no decoded audio')
-        with path.open('rb') as audio:
+        is_path = isinstance(path, Path)
+        with path.open('rb') if is_path else nullcontext(path) as audio:
+            size = os.fstat(audio.fileno()).st_size
+            if size <= 0:
+                raise InvalidArtifactError('Generated MP3 is empty')
+            audio.seek(0)
+            result = subprocess.run(
+                [
+                    'ffmpeg',
+                    '-nostdin',
+                    '-v',
+                    'error',
+                    '-xerror',
+                    '-progress',
+                    'pipe:1',
+                    '-f',
+                    'mp3',
+                    '-i',
+                    str(path) if is_path else 'pipe:0',
+                    '-map',
+                    '0:a:0',
+                    '-f',
+                    'null',
+                    '-',
+                ],
+                stdin=None if is_path else audio,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=True,
+            )
+            progress = dict(
+                line.split('=', 1) for line in result.stdout.splitlines() if '=' in line
+            )
+            duration = int(progress['out_time_us']) / 1_000_000
+            if duration <= 0 or progress.get('progress') != 'end':
+                raise InvalidArtifactError('Generated MP3 has no decoded audio')
+            audio.seek(0)
             return duration, size, hashlib.file_digest(audio, 'sha256').hexdigest()
     except (OSError, subprocess.SubprocessError, KeyError, ValueError) as exc:
         raise InvalidArtifactError(

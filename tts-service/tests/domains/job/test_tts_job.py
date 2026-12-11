@@ -170,7 +170,7 @@ async def test_run_tts_job_success(mock_job_store, mock_tts_engine, mock_storage
         patch.object(Path, 'mkdir'),
         patch.object(Path, 'exists', return_value=True),
         patch.object(Path, 'stat') as mock_stat,
-        patch.object(Path, 'replace'),
+        patch.object(Path, 'hardlink_to'),
     ):
         mock_audio_segment.from_wav.return_value = MagicMock(duration_seconds=1.0)
         mock_audio_segment.from_file.return_value = MagicMock(duration_seconds=1.0)
@@ -310,7 +310,7 @@ async def test_run_tts_job_storage_failure_does_not_complete(mock_job_store, moc
         patch.object(Path, 'mkdir'),
         patch.object(Path, 'exists', return_value=True),
         patch.object(Path, 'stat') as mock_stat,
-        patch.object(Path, 'replace'),
+        patch.object(Path, 'hardlink_to'),
     ):
         mock_audio_segment.from_wav.return_value = MagicMock(duration_seconds=1.0)
         mock_audio_segment.from_file.return_value = MagicMock(duration_seconds=1.0)
@@ -400,7 +400,7 @@ async def test_run_tts_job_claims_only_queued_state(
         patch.object(Path, 'mkdir'),
         patch.object(Path, 'exists', return_value=True),
         patch.object(Path, 'stat') as mock_stat,
-        patch.object(Path, 'replace'),
+        patch.object(Path, 'hardlink_to'),
     ):
         mock_audio_segment.from_wav.return_value = MagicMock(duration_seconds=1.0)
         mock_stat.return_value.st_size = 1024 * 1024

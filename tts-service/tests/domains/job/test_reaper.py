@@ -285,6 +285,19 @@ class TestReaperLeavesTerminalAlone:
         assert counts == {}
         assert await job_store.get('job-1') == original
 
+    async def test_restart_releases_interrupted_terminal_cleanup(
+        self, job_store, schedule_recorder
+    ):
+        await job_store.set('job-1', _make_job(status='deleted', cleanup_token='old-request'))
+
+        counts = await reap_orphaned_jobs(job_store)
+
+        assert counts == {'released_cleanup_claims': 1}
+        assert not schedule_recorder
+        recovered = await job_store.get('job-1')
+        assert recovered['status'] == 'deleted'
+        assert recovered['cleanup_token'] is None
+
 
 class TestReaperEdgeCases:
     """Empty store, missing status, mixed populations."""
