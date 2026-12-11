@@ -34,16 +34,38 @@ import json
 import logging
 import time
 from collections import defaultdict
+from pathlib import Path
 from typing import Any, Optional
 
 import redis.asyncio as redis
 from redis.exceptions import WatchError
 
-from app.config import REDIS_JOB_TTL, REDIS_URL
+from app.config import ARTIFACT_DIR_NAME, OUTPUT_DIR, REDIS_JOB_TTL, REDIS_URL
 from app.core.exceptions import JobStoreError
 from app.domains.job.state import MAX_RESUME_ATTEMPTS, TERMINAL_STATES
 
 logger = logging.getLogger(__name__)
+
+
+def remove_local_download(
+    output_dir: Path, job_id: str, local_path: str | None, *, allow_legacy: bool = False
+) -> None:
+    if not local_path:
+        return
+    root = output_dir.resolve()
+    path = Path(local_path)
+    directory = path.parent.resolve()
+    if directory == root and path.name == f'{job_id}.mp3':
+        if allow_legacy:
+            path.unlink(missing_ok=True)
+        return
+    if not (
+        directory == root / ARTIFACT_DIR_NAME
+        and path.name.startswith(f'{job_id}-')
+        and path.suffix == '.mp3'
+    ):
+        raise ValueError('Invalid canonical download path')
+    path.unlink(missing_ok=True)
 
 
 def _matches_fields(job: dict[str, Any], expected: dict[str, Any] | None) -> bool:
@@ -618,6 +640,17 @@ async def reap_orphaned_jobs(job_store: JobStore) -> dict[str, int]:
 
     for job_id, job_data in jobs.items():
         status = job_data.get('status')
+        if status == 'cancelled' and job_data.get('local_path'):
+            try:
+                await asyncio.to_thread(
+                    remove_local_download, OUTPUT_DIR, job_id, job_data['local_path']
+                )
+            except (OSError, ValueError):
+                logger.error(
+                    'Unable to clean up the cancelled download for job "%s". Retry cancellation.',
+                    job_id,
+                )
+            continue
         if status == 'deleted' and (token := job_data.get('cleanup_token')):
             # Startup runs after the former worker has exited. Make its
             # interrupted cleanup retryable without releasing a newer claim.

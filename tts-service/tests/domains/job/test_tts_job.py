@@ -119,7 +119,7 @@ def _make_mock_executor():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('completion', ['success', 'write_failed', 'ack_lost'])
+@pytest.mark.parametrize('completion', ['success', 'write_failed', 'ack_lost', 'cancelled'])
 async def test_run_tts_job_tracks_published_artifact(
     mock_job_store, mock_tts_engine, mock_storage_backend, completion
 ):
@@ -131,6 +131,9 @@ async def test_run_tts_job_tracks_published_artifact(
         completing = values.get('status') == 'completed'
         if completing and completion == 'write_failed':
             raise JobStoreError('Completion write failed')
+        if completing and completion == 'cancelled':
+            saved['status'] = 'cancelled'
+            raise JobStoreError('Completion write failed after cancellation')
         saved.update(values)
         if completing and completion == 'ack_lost':
             raise JobStoreError('Completion acknowledgement lost')
@@ -203,6 +206,9 @@ async def test_run_tts_job_tracks_published_artifact(
         assert paths_at_link == [saved['local_path']]
         if completion == 'write_failed':
             assert saved['status'] == 'failed'
+            unlink.assert_called_once_with(missing_ok=True)
+        elif completion == 'cancelled':
+            assert saved['status'] == 'cancelled'
             unlink.assert_called_once_with(missing_ok=True)
         else:
             assert saved['status'] == 'completed'

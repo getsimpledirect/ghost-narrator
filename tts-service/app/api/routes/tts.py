@@ -56,7 +56,6 @@ from starlette.types import Receive, Scope, Send
 
 from app.api.dependencies import AUTH_ERROR_RESPONSES, api_error, require_api_key
 from app.config import (
-    ARTIFACT_DIR_NAME,
     GCS_AUDIO_PREFIX,
     MAX_JOB_ID_LENGTH,
     MAX_TEXT_LENGTH,
@@ -68,7 +67,7 @@ from app.config import (
 from app.core.exceptions import InvalidArtifactError, JobStoreError
 from app.domains.job.runner import run_tts_job
 from app.domains.job.state import TERMINAL_STATES
-from app.domains.job.store import get_job_store
+from app.domains.job.store import get_job_store, remove_local_download
 from app.domains.voices.registry import InvalidReferenceError, get_voice_registry
 from app.models.schemas import (
     APIErrorResponse,
@@ -580,6 +579,14 @@ async def delete_job(
 
     status = job['status']
     if status == 'cancelled':
+        try:
+            await run_in_threadpool(
+                remove_local_download, OUTPUT_DIR, job_id, job.get('local_path')
+            )
+        except (OSError, ValueError) as exc:
+            raise api_error(
+                503, 'ARTIFACT_DELETE_FAILED', 'Unable to remove the local download'
+            ) from exc
         return {'job_id': job_id, 'status': 'cancelled'}
     if status not in TERMINAL_STATES:
         updates = {
@@ -624,7 +631,9 @@ async def _finish_terminal_delete(
     removed = False
     try:
         try:
-            await run_in_threadpool(_remove_local_download, job_id, local_path)
+            await run_in_threadpool(
+                remove_local_download, OUTPUT_DIR, job_id, local_path, allow_legacy=True
+            )
         except (OSError, ValueError) as exc:
             raise api_error(
                 503, 'ARTIFACT_DELETE_FAILED', 'Unable to remove the local download'
@@ -645,23 +654,6 @@ async def _finish_terminal_delete(
                 logger.error(
                     'Unable to release cleanup claim for job "%s". Inspect job state.', job_id
                 )
-
-
-def _remove_local_download(job_id: str, local_path: str | None) -> None:
-    if not local_path:
-        return
-    root = OUTPUT_DIR.resolve()
-    path = Path(local_path)
-    directory = path.parent.resolve()
-    legacy = directory == root and path.name == f'{job_id}.mp3'
-    private = (
-        directory == root / ARTIFACT_DIR_NAME
-        and path.name.startswith(f'{job_id}-')
-        and path.suffix == '.mp3'
-    )
-    if not (legacy or private):
-        raise ValueError('Invalid canonical download path')
-    path.unlink(missing_ok=True)
 
 
 # Default page size for /tts/jobs when the caller doesn't pass `?limit=`.

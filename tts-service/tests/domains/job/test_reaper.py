@@ -43,6 +43,22 @@ def job_store():
     return store
 
 
+async def test_cleans_pending_cancelled_download_after_restart(job_store, tmp_path, monkeypatch):
+    monkeypatch.setattr('app.domains.job.store.OUTPUT_DIR', tmp_path)
+    artifact_dir = tmp_path / '.artifacts'
+    artifact_dir.mkdir()
+    for job_id, status in [('cancelled-job', 'cancelled'), ('completed-job', 'completed')]:
+        path = artifact_dir / f'{job_id}-fixture.mp3'
+        path.write_bytes(b'synthetic audio')
+        await job_store.create_if_not_exists(job_id, {'status': status, 'local_path': str(path)})
+
+    assert await reap_orphaned_jobs(job_store) == {}
+
+    assert not (artifact_dir / 'cancelled-job-fixture.mp3').exists()
+    assert (await job_store.get('cancelled-job'))['status'] == 'cancelled'
+    assert (artifact_dir / 'completed-job-fixture.mp3').is_file()
+
+
 @pytest.fixture
 def schedule_recorder(monkeypatch):
     """Capture scheduled resume tasks without executing them.

@@ -799,15 +799,25 @@ async def run_tts_job(
             verified_outcome = 'failed'
         failed['verification'] = verification(verified_outcome, failed_segments)
         current = await job_store.get(job_id, strict=True)
+        failure_recorded = False
         if (
             current
+            and current.get('created_at') == created_at
             and current.get('status') not in TERMINAL_STATES
-            and await update_job(failed, expected_status=current.get('status'))
         ):
+            failure_recorded = await update_job(failed, expected_status=current.get('status'))
+            if not failure_recorded:
+                current = await job_store.get(job_id, strict=True)
+        if final_mp3 is not None and (
+            failure_recorded
+            or not current
+            or current.get('created_at') != created_at
+            or current.get('status') in TERMINAL_STATES - {'completed'}
+        ):
+            final_mp3.unlink(missing_ok=True)
+        if failure_recorded:
             from app.api.routes.metrics import record_job_failed
 
-            if final_mp3 is not None:
-                final_mp3.unlink(missing_ok=True)
             record_job_failed()
             await notify_job_failed(job_id, operation)
         return
