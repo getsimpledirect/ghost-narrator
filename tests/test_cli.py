@@ -14,7 +14,7 @@ TEXT = "First line.\r\n\r\nLast line. "
 DEFAULT_ID = "founder-reality-1"
 
 
-def schema(modern=True):
+def schema(modern=True, temporary=True):
     properties = {"preserve_source_wording": {}, "voice_profile": {}}
     if modern:
         properties["verification_mode"] = {"enum": ["verified", "unverified"]}
@@ -40,6 +40,7 @@ def schema(modern=True):
                     )
                 }
             },
+            **({"/voices/temporary/{job_id}": {"post": {}}} if temporary else {}),
             "/tts/{job_id}": {
                 "delete": {
                     "parameters": (
@@ -249,7 +250,6 @@ def test_async_exact_bytes_with_exactly_one_submit(
             "--async",
             "--job-id",
             DEFAULT_ID,
-            "--require-verification",
         ],
         handle,
     )
@@ -259,7 +259,7 @@ def test_async_exact_bytes_with_exactly_one_submit(
     assert calls == ["/openapi.json", "/tts/generate"]
 
 
-def test_blocking_temporary_voice_is_retained_and_mp3_is_verified(cli, tmp_path):
+def test_blocking_temporary_voice_is_bound_to_one_job_and_mp3_is_verified(cli, tmp_path):
     output = tmp_path / "article.mp3"
     sample = tmp_path / "reference.wav"
     sample.write_bytes(b"RIFF")
@@ -270,10 +270,10 @@ def test_blocking_temporary_voice_is_retained_and_mp3_is_verified(cli, tmp_path)
         path = request.url.path
         if path == "/openapi.json":
             return httpx.Response(200, json=schema())
-        if path == "/voices/upload":
+        if path.startswith("/voices/temporary/"):
             assert request.method == "POST"
-            profile = request.url.params["name"]
-            assert profile.startswith("narrator-tmp-")
+            generation["job"] = path.rsplit("/", 1)[-1]
+            profile = f"narrator-tmp-{generation['job']}-{'a' * 32}"
             generation["voice"] = profile
             return httpx.Response(
                 201,
@@ -287,7 +287,8 @@ def test_blocking_temporary_voice_is_retained_and_mp3_is_verified(cli, tmp_path)
             payload = json.loads(request.content)
             assert payload["voice_profile"] == generation["voice"]
             assert payload["text"] == TEXT
-            generation["job"] = payload["job_id"]
+            assert payload["temporary_voice"] is True
+            assert payload["job_id"] == generation["job"]
             return httpx.Response(
                 202, json={"job_id": generation["job"], "status": "queued"}
             )
@@ -323,6 +324,48 @@ def test_blocking_temporary_voice_is_retained_and_mp3_is_verified(cli, tmp_path)
     assert data["checksum_verified"] and data["verification"]["status"] == "passed"
     assert data["voice_profile"] == generation["voice"]
     assert "processing" in err and "test-token" not in err
+
+
+def test_temporary_voice_requires_supported_upload_and_preserves_uncertain_job(cli, tmp_path):
+    sample = tmp_path / "reference.wav"
+    sample.write_bytes(b"RIFF")
+    args = ["generate", "--voice-sample", str(sample), "--text", TEXT, "--async"]
+
+    def earlier(request):
+        assert request.url.path == "/openapi.json"
+        return httpx.Response(200, json=schema(temporary=False))
+
+    assert cli(args, earlier)[0] == 8
+
+    calls = []
+
+    def uncertain(request):
+        path = request.url.path
+        calls.append((request.method, path))
+        if path == "/openapi.json":
+            return httpx.Response(200, json=schema())
+        if path.startswith("/voices/temporary/"):
+            voice = f"narrator-tmp-{path.rsplit('/', 1)[-1]}-{'a' * 32}"
+            return httpx.Response(
+                201,
+                json={
+                    "profile": voice,
+                    "status": "created",
+                    "voice_reference_id": "voice-digest",
+                },
+            )
+        assert path == "/tts/generate"
+        raise httpx.ReadTimeout("uncertain submission", request=request)
+
+    rc, data, stderr = cli(args, uncertain)
+    assert rc == 5 and data["temporary_voice"] is True
+    assert data["voice_profile"] == f"narrator-tmp-{data['job_id']}-{'a' * 32}"
+    assert "unconfirmed or active" in stderr
+    assert calls == [
+        ("GET", "/openapi.json"),
+        ("POST", f"/voices/temporary/{data['job_id']}"),
+        ("POST", "/tts/generate"),
+    ]
 
 
 def test_baseline_reports_missing_named_voice_and_verification(cli):
@@ -378,10 +421,10 @@ def test_legacy_default_generation_without_artifact_metadata(cli, tmp_path):
             200, content=AUDIO, headers={"content-type": "audio/mpeg"}
         )
 
-    rc, data, err = cli(
-        ["generate", "--voice", "default", "--text", TEXT, "--output", str(output)],
-        handle,
-    )
+    args = ["generate", "--voice", "default", "--text", TEXT, "--output", str(output)]
+    assert cli(args, handle)[0] == 8
+    assert not output.exists()
+    rc, data, err = cli([*args, "--allow-unverified"], handle)
     assert rc == 0 and output.read_bytes() == AUDIO
     assert (
         data["checksum_verified"] is False
@@ -488,11 +531,36 @@ def test_invalid_artifact_never_publishes_an_output(cli, tmp_path, change, expec
             DEFAULT_ID,
             "--output",
             str(output),
-            "--require-verification",
         ],
         handle,
     )
     assert rc == expected and list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("operation", ["wait", "download"])
+def test_job_completion_requires_evidence_unless_explicitly_allowed(
+    cli, tmp_path, operation
+):
+    body = {"job_id": DEFAULT_ID, "status": "completed"}
+    output = tmp_path / "unverified.mp3"
+
+    def handle(request):
+        if request.url.path == f"/tts/status/{DEFAULT_ID}":
+            return httpx.Response(200, json=body)
+        assert request.url.path == f"/tts/download/{DEFAULT_ID}"
+        return httpx.Response(
+            200, content=AUDIO, headers={"content-type": "audio/mpeg"}
+        )
+
+    args = ["jobs", operation, DEFAULT_ID]
+    if operation == "download":
+        args.extend(("--output", str(output)))
+    assert cli(args, handle)[0] == 7
+    assert not output.exists()
+    rc, data, _ = cli([*args, "--allow-unverified"], handle)
+    assert rc == 0 and data["verification"]["status"] == "unavailable"
+    if operation == "download":
+        assert output.read_bytes() == AUDIO and not data["checksum_verified"]
 
 
 def test_download_never_overwrites_existing_file(cli, tmp_path):

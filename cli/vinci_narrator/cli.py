@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 import time
@@ -106,10 +107,18 @@ def parser() -> argparse.ArgumentParser:
         )
 
     def verification_option(cmd):
-        cmd.add_argument(
+        options = cmd.add_mutually_exclusive_group()
+        options.add_argument(
             "--require-verification",
             action="store_true",
-            help="Require a transcript verification result that passed",
+            default=True,
+            help="Require passed transcript verification and artifact evidence (default)",
+        )
+        options.add_argument(
+            "--allow-unverified",
+            dest="require_verification",
+            action="store_false",
+            help="Allow completion without transcript verification or artifact evidence",
         )
 
     commands = root.add_subparsers(dest="command", required=True)
@@ -234,37 +243,55 @@ async def voice_list(api: API) -> dict[str, Any]:
 async def upload(
     api: API,
     schema: dict[str, Any],
-    name: str,
+    name: str | None,
     sample: Path,
     *,
-    temporary: bool = False,
-) -> str | None:
+    temporary_job_id: str | None = None,
+) -> tuple[str, str | None]:
     if sample.suffix.lower() != ".wav":
         raise NarratorError(2, "Choose an authorized WAV file.")
-    params = {"name": name}
-    if advertised_parameter(schema, "/voices/upload", "post", "overwrite"):
+    path = "voices/upload"
+    params = {}
+    if temporary_job_id is not None:
+        path = f"voices/temporary/{temporary_job_id}"
+    else:
+        params["name"] = name
+    if temporary_job_id is None and advertised_parameter(
+        schema, "/voices/upload", "post", "overwrite"
+    ):
         params["overwrite"] = "false"
-    elif not temporary and name in (await voice_list(api))["profiles"]:
+    elif temporary_job_id is None and name in (await voice_list(api))["profiles"]:
         raise NarratorError(2, "That voice exists. Choose a new profile name.")
     try:
         with sample.open("rb") as recording:
             # Multipart filenames can reach server logs. Use a fixed basename.
             response = await api.object(
                 "POST",
-                "voices/upload",
+                path,
                 params=params,
                 files={"file": ("reference.wav", recording, "audio/wav")},
             )
     except OSError:
         raise NarratorError(2, "Could not read the WAV file.") from None
-    if response.get("profile") != name or response.get("status") != "created":
+    profile = response.get("profile")
+    if (
+        not isinstance(profile, str)
+        or response.get("status") != "created"
+        or (
+            temporary_job_id is not None
+            and not re.fullmatch(f"narrator-tmp-{temporary_job_id}-[0-9a-f]{{32}}", profile)
+        )
+        or (temporary_job_id is None and profile != name)
+    ):
         raise NarratorError(8, "The service did not confirm the voice upload.")
     identity = response.get("voice_reference_id")
     if identity is not None and (
         not isinstance(identity, str) or not VALID_PROFILE.fullmatch(identity)
     ):
         raise NarratorError(8, "The service returned an invalid voice reference ID.")
-    return identity
+    if temporary_job_id is not None and identity is None:
+        raise NarratorError(8, "The service did not identify the temporary voice reference.")
+    return profile, identity
 
 
 def verification(body: dict[str, Any]) -> dict[str, Any]:
@@ -352,7 +379,11 @@ def require_completion(result: dict[str, Any], required: bool) -> None:
         if (
             required
             and result["status"] == "failed"
-            and result["verification"]["status"] in {"failed", "unavailable"}
+            and (
+                result["verification"]["status"] == "failed"
+                or result.get("error_code")
+                in {"VERIFICATION_FAILED", "VERIFICATION_UNAVAILABLE"}
+            )
         ):
             raise NarratorError(
                 7, "Required transcript verification did not pass.", **result
@@ -364,6 +395,10 @@ def require_completion(result: dict[str, Any], required: bool) -> None:
     ):
         raise NarratorError(
             7, "Required transcript verification did not pass.", **result
+        )
+    if required and "artifact" not in result:
+        raise NarratorError(
+            7, "The service did not provide the required artifact checksum.", **result
         )
 
 
@@ -423,10 +458,6 @@ async def download(
     check_destination(output)
     job_id = result["job_id"]
     proof = result.get("artifact")
-    if required and proof is None:
-        raise NarratorError(
-            7, "The service did not provide the required artifact checksum."
-        )
     path = proof["download_url"][1:] if proof else f"tts/download/{job_id}"
     staging: Path | None = None
     try:
@@ -481,11 +512,8 @@ async def generate(api: API, args: argparse.Namespace) -> dict[str, Any]:
         check_destination(args.output)
     source = read_source(args)
     job_id = validate_id(args.job_id) if args.job_id else uuid.uuid4().hex
-    profile = (
-        validate_profile(args.voice)
-        if args.voice is not None
-        else "narrator-tmp-" + uuid.uuid4().hex
-    )
+    temporary = args.voice_sample is not None
+    profile = None if temporary else validate_profile(args.voice)
     api.headers()
     schema = await api.openapi()
     modern = has_verified_api(schema)
@@ -501,14 +529,27 @@ async def generate(api: API, args: argparse.Namespace) -> dict[str, Any]:
             "The server supports exact text. Verification evidence is unavailable on this revision.",
             file=sys.stderr,
         )
+    temporary_route = schema["paths"].get("/voices/temporary/{job_id}")
+    if temporary and (
+        not isinstance(temporary_route, dict)
+        or not isinstance(temporary_route.get("post"), dict)
+    ):
+        raise NarratorError(
+            8, "This service does not support one-job voice uploads. Use a registered voice."
+        )
 
-    args._interrupt_context = {"job_id": job_id, "voice_profile": profile}
+    args._interrupt_context = {"job_id": job_id}
+    if temporary:
+        args._interrupt_context["temporary_voice"] = True
+    if profile is not None:
+        args._interrupt_context["voice_profile"] = profile
     try:
         reference_id = None
-        if args.voice_sample is not None:
-            reference_id = await upload(
-                api, schema, profile, args.voice_sample, temporary=True
+        if temporary:
+            profile, reference_id = await upload(
+                api, schema, None, args.voice_sample, temporary_job_id=job_id
             )
+            args._interrupt_context["voice_profile"] = profile
         payload = {
             "job_id": job_id,
             "text": source,
@@ -516,7 +557,11 @@ async def generate(api: API, args: argparse.Namespace) -> dict[str, Any]:
             "preserve_source_wording": True,
         }
         if modern:
-            payload["verification_mode"] = "verified"
+            payload["verification_mode"] = (
+                "verified" if args.require_verification else "unverified"
+            )
+        if temporary:
+            payload["temporary_voice"] = True
         response = await api.object("POST", "tts/generate", json=payload)
         state = job_status(response, job_id)
         if state in FAILED:
@@ -529,7 +574,7 @@ async def generate(api: API, args: argparse.Namespace) -> dict[str, Any]:
                 "status": state,
                 "accepted": True,
                 "voice_profile": profile,
-                "verification_requested": modern,
+                "verification_requested": args.require_verification,
                 **(
                     {"voice_reference_id": reference_id}
                     if reference_id is not None
@@ -544,7 +589,7 @@ async def generate(api: API, args: argparse.Namespace) -> dict[str, Any]:
             job_id,
             args.timeout,
             args.poll_interval,
-            modern or args.require_verification,
+            args.require_verification,
         )
         if modern and (
             result.get("input_sha256")
@@ -559,12 +604,13 @@ async def generate(api: API, args: argparse.Namespace) -> dict[str, Any]:
                 7,
                 "The completed job evidence does not match the submitted input or voice.",
             )
-        return await download(
-            api, result, args.output, modern or args.require_verification
-        )
+        return await download(api, result, args.output, args.require_verification)
     except NarratorError as exc:
         exc.context.setdefault("job_id", job_id)
-        exc.context.setdefault("voice_profile", profile)
+        if profile is not None:
+            exc.context.setdefault("voice_profile", profile)
+        if temporary:
+            exc.context.setdefault("temporary_voice", True)
         raise
 
 
@@ -593,7 +639,7 @@ async def perform(api: API, args: argparse.Namespace) -> dict[str, Any]:
         name = validate_profile(args.profile, named_only=True)
         if args.operation == "add":
             api.headers()
-            identity = await upload(api, await api.openapi(), name, args.sample)
+            _, identity = await upload(api, await api.openapi(), name, args.sample)
             return {
                 "profile": name,
                 "status": "created",
@@ -706,5 +752,7 @@ def main(
         context = f" Job ID {error.context['job_id']}."
     if error.context.get("voice_profile", "").startswith("narrator-tmp-"):
         context += f" Temporary profile {error.context['voice_profile']}."
+    if error.context.get("temporary_voice"):
+        context += " Check the job before retrying. The service keeps a temporary WAV while its job is unconfirmed or active."
     print(str(error) + context, file=sys.stderr)
     return error.code

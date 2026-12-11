@@ -29,9 +29,17 @@ import tempfile
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Query, UploadFile
+from fastapi import Path as FastApiPath
+from starlette.concurrency import run_in_threadpool
 
 from app.api.dependencies import AUTH_ERROR_RESPONSES, api_error, require_api_key
-from app.domains.voices.registry import get_voice_registry
+from app.core.exceptions import JobStoreError
+from app.domains.job.store import get_job_store
+from app.domains.voices.registry import (
+    TEMPORARY_JOB_ID_PATTERN,
+    get_voice_registry,
+    new_temporary_profile,
+)
 from app.models.schemas import (
     APIErrorResponse,
     VoiceDeleteResponse,
@@ -52,6 +60,38 @@ def _validate_and_save(source_path: Path, dest_path: Path, *, overwrite: bool) -
     from app.domains.voices.upload import validate_and_save
 
     return validate_and_save(source_path, dest_path, overwrite=overwrite)
+
+
+def _save_upload(file: UploadFile, dest: Path, *, overwrite: bool) -> str:
+    if not file.filename or not file.filename.lower().endswith('.wav'):
+        raise api_error(400, 'VOICE_FORMAT_INVALID', 'Only WAV files are accepted')
+    with tempfile.NamedTemporaryFile(suffix='.wav') as tmp:
+        shutil.copyfileobj(file.file, tmp)
+        tmp.flush()
+        try:
+            return _validate_and_save(Path(tmp.name), dest, overwrite=overwrite)
+        except FileExistsError as exc:
+            raise api_error(409, 'VOICE_PROFILE_EXISTS', 'Voice profile already exists') from exc
+        except Exception as exc:
+            raise api_error(
+                422, 'VOICE_REFERENCE_INVALID', 'Reference WAV failed audio validation'
+            ) from exc
+
+
+def _save_temporary_upload(file: UploadFile, job_id: str) -> VoiceUploadResponse:
+    name = new_temporary_profile(job_id)
+    dest = get_voice_registry().temporary_path(job_id, name)
+    dest.parent.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        dest.parent.mkdir(mode=0o700)
+    except FileExistsError as exc:
+        raise api_error(409, 'VOICE_PROFILE_EXISTS', 'This job already has an upload') from exc
+    try:
+        reference_id = _save_upload(file, dest, overwrite=False)
+    except Exception:
+        dest.parent.rmdir()
+        raise
+    return VoiceUploadResponse(profile=name, status='created', voice_reference_id=reference_id)
 
 
 @router.get(
@@ -104,8 +144,6 @@ def upload_voice(
     """Upload a WAV reference for a named profile."""
     if name == 'default':
         raise api_error(400, 'VOICE_PROFILE_RESERVED', 'Configure the default voice on the server')
-    if not file.filename or not file.filename.lower().endswith('.wav'):
-        raise api_error(400, 'VOICE_FORMAT_INVALID', 'Only WAV files are accepted')
 
     registry = get_voice_registry()
     try:
@@ -113,22 +151,34 @@ def upload_voice(
     except ValueError as exc:
         raise api_error(400, 'VOICE_PROFILE_INVALID', str(exc)) from exc
 
-    with tempfile.NamedTemporaryFile(suffix='.wav') as tmp:
-        shutil.copyfileobj(file.file, tmp)
-        tmp.flush()
-        try:
-            reference_id = _validate_and_save(Path(tmp.name), dest, overwrite=overwrite)
-        except FileExistsError as exc:
-            raise api_error(409, 'VOICE_PROFILE_EXISTS', 'Voice profile already exists') from exc
-        except Exception as exc:
-            raise api_error(
-                422, 'VOICE_REFERENCE_INVALID', 'Reference WAV failed audio validation'
-            ) from exc
+    reference_id = _save_upload(file, dest, overwrite=overwrite)
 
     from app.core.tts_engine import get_tts_engine
 
     get_tts_engine().invalidate_voice(name)
     return VoiceUploadResponse(profile=name, status='created', voice_reference_id=reference_id)
+
+
+@router.post(
+    '/temporary/{job_id}',
+    summary='Upload a private reference for one job',
+    response_model=VoiceUploadResponse,
+    status_code=201,
+    description=(
+        'Upload a create-only WAV for this job ID. Submit it with temporary_voice=true '
+        'and the returned profile name. The service removes the WAV when the job is terminal.'
+    ),
+)
+async def upload_temporary_voice(
+    job_id: str = FastApiPath(..., pattern=f'^{TEMPORARY_JOB_ID_PATTERN}$'),
+    file: UploadFile = File(...),
+):
+    try:
+        if await get_job_store().get(job_id, strict=True):
+            raise api_error(409, 'JOB_ID_CONFLICT', 'A job already uses this identifier')
+    except JobStoreError as exc:
+        raise api_error(503, 'JOB_STORE_UNAVAILABLE', 'Unable to check the job identifier') from exc
+    return await run_in_threadpool(_save_temporary_upload, file, job_id)
 
 
 @router.delete(
