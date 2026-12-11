@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import io
 import json
+import signal
 
 import httpx
 import pytest
@@ -655,3 +656,47 @@ def test_download_deadline_removes_a_partial_output(cli, tmp_path):
     assert rc == 5 and result["job_id"] == DEFAULT_ID
     assert 0 < stream.emitted < len(body)
     assert stream.closed and list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("runner_handles_sigint", [True, False])
+def test_interrupted_submission_keeps_job_and_voice_identity(
+    cli, caplog, runner_handles_sigint
+):
+    def delegate_sigint(signum, frame):
+        signal.default_int_handler(signum, frame)
+
+    async def handle(request):
+        if request.url.path == "/openapi.json":
+            return httpx.Response(200, json=schema())
+        assert request.method == "POST" and request.url.path == "/tts/generate"
+        signal.raise_signal(signal.SIGINT)
+        await asyncio.sleep(0)
+        return httpx.Response(202, json={"job_id": DEFAULT_ID, "status": "queued"})
+
+    # Asyncio in Python 3.10 leaves the handler in place. Exercise that signal
+    # path alongside the newer runner's automatic main-task cancellation.
+    old_handler = signal.signal(
+        signal.SIGINT,
+        signal.default_int_handler if runner_handles_sigint else delegate_sigint,
+    )
+    try:
+        rc, result, stderr = cli(
+            [
+                "generate",
+                "--voice",
+                "george",
+                "--text",
+                TEXT,
+                "--async",
+                "--job-id",
+                DEFAULT_ID,
+            ],
+            handle,
+        )
+    finally:
+        signal.signal(signal.SIGINT, old_handler)
+
+    assert rc == result["error"]["code"] == 130
+    assert result["job_id"] == DEFAULT_ID and result["voice_profile"] == "george"
+    assert "Traceback" not in stderr
+    assert "unhandled exception during asyncio.run() shutdown" not in caplog.text

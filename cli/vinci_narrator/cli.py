@@ -502,6 +502,7 @@ async def generate(api: API, args: argparse.Namespace) -> dict[str, Any]:
             file=sys.stderr,
         )
 
+    args._interrupt_context = {"job_id": job_id, "voice_profile": profile}
     try:
         reference_id = None
         if args.voice_sample is not None:
@@ -561,13 +562,6 @@ async def generate(api: API, args: argparse.Namespace) -> dict[str, Any]:
         return await download(
             api, result, args.output, modern or args.require_verification
         )
-    except (asyncio.CancelledError, KeyboardInterrupt):
-        raise NarratorError(
-            130,
-            "Interrupted. Check the job and voice profile before retrying.",
-            job_id=job_id,
-            voice_profile=profile,
-        ) from None
     except NarratorError as exc:
         exc.context.setdefault("job_id", job_id)
         exc.context.setdefault("voice_profile", profile)
@@ -611,6 +605,7 @@ async def perform(api: API, args: argparse.Namespace) -> dict[str, Any]:
         return {"profile": name, "status": "deleted"}
 
     job_id = validate_id(args.job_id)
+    args._interrupt_context = {"job_id": job_id}
     try:
         if args.operation == "wait":
             return await wait(
@@ -679,6 +674,7 @@ def main(
 ) -> int:
     argv = sys.argv[1:] if argv is None else argv
     json_mode = "--json" in argv
+    args: argparse.Namespace | None = None
     try:
         args = parser().parse_args(argv)
         endpoint = getattr(
@@ -689,7 +685,9 @@ def main(
         error = NarratorError(2, "Use a valid service endpoint.")
     except KeyboardInterrupt:
         error = NarratorError(
-            130, "Interrupted. Check the existing job before submitting again."
+            130,
+            "Interrupted. Check the existing job before submitting again.",
+            **getattr(args, "_interrupt_context", {}),
         )
     except NarratorError as exc:
         error = exc
