@@ -22,7 +22,9 @@
 
 import pytest
 import asyncio
+from app.domains.job import store
 from app.domains.job.store import JobStore
+from app.domains.voices.registry import VoiceRegistry, new_temporary_profile
 
 
 class TestJobStore:
@@ -81,3 +83,38 @@ class TestJobStore:
         await asyncio.sleep(1.1)
         result = await job_store.get('expiring-job')
         assert result is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('terminal', ['completed', 'failed', 'cancelled'])
+    async def test_terminal_voice_cleanup_leaves_other_references(
+        self, job_store, tmp_path, monkeypatch, terminal
+    ):
+        registry = VoiceRegistry(tmp_path)
+        monkeypatch.setattr(store, 'get_voice_registry', lambda: registry)
+        job_id = 'a' * 32
+        name = new_temporary_profile(job_id)
+        named = registry.profile_path(name)
+        named.write_bytes(b'named reference')
+        temporary = registry.temporary_path(job_id, name)
+        temporary.parent.mkdir(parents=True)
+        temporary.write_bytes(b'one job')
+        other_job = 'b' * 32
+        unconfirmed = registry.temporary_path(other_job, new_temporary_profile(other_job))
+        unconfirmed.parent.mkdir()
+        unconfirmed.write_bytes(b'unconfirmed')
+        await job_store.set(job_id, {'status': 'queued', 'voice_profile': name, 'temporary_voice': True})
+        assert await job_store.update(job_id, {'status': 'processing'})
+        assert temporary.exists()
+        assert await job_store.update(job_id, {'status': terminal})
+        assert not temporary.exists()
+        temporary.parent.mkdir()
+        temporary.write_bytes(b'left behind after interrupted cleanup')
+        await store.reap_orphaned_jobs(job_store)
+        assert not temporary.exists()
+        assert named.read_bytes() == b'named reference'
+        assert unconfirmed.read_bytes() == b'unconfirmed'
+        replacement = registry.temporary_path(job_id, new_temporary_profile(job_id))
+        replacement.parent.mkdir()
+        replacement.write_bytes(b'new upload after reuse')
+        await store.reap_orphaned_jobs(job_store)
+        assert replacement.read_bytes() == b'new upload after reuse'

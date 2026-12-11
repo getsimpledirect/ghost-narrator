@@ -31,9 +31,23 @@ from __future__ import annotations
 import hashlib
 import re
 import shutil
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
+
+
+TEMPORARY_JOB_ID_PATTERN = r'[a-f0-9]{32}'
+
+
+def _temporary_profile_prefix(job_id: str) -> str:
+    if not re.fullmatch(TEMPORARY_JOB_ID_PATTERN, job_id):
+        raise ValueError('Temporary voices require a 32-character lowercase hexadecimal job ID')
+    return f'narrator-tmp-{job_id}-'
+
+
+def new_temporary_profile(job_id: str) -> str:
+    return f'{_temporary_profile_prefix(job_id)}{uuid.uuid4().hex}'
 
 
 @dataclass(frozen=True)
@@ -62,6 +76,7 @@ class VoiceRegistry:
     def __init__(self, voices_dir: Path, default_path: Path | None = None) -> None:
         self._voices_dir = voices_dir
         self._profiles_dir = voices_dir / 'profiles'
+        self._temporary_dir = voices_dir / 'temporary'
         self._default_path = default_path or voices_dir / 'default' / 'reference.wav'
 
     def _validate_name(self, name: str) -> None:
@@ -89,12 +104,20 @@ class VoiceRegistry:
         return path
 
     def identify(
-        self, profile: str, *, snapshot: Path | None = None, validate: bool = False
+        self,
+        profile: str,
+        *,
+        snapshot: Path | None = None,
+        validate: bool = False,
+        temporary_job_id: str | None = None,
     ) -> VoiceReference:
         """Hash the audio and the transcript used to build its clone prompt."""
         from app.config import VOICE_SAMPLE_REF_TEXT
 
-        source = self.resolve(profile)
+        if temporary_job_id is None:
+            source = self.resolve(profile)
+        else:
+            source = self.temporary_path(temporary_job_id, profile)
         transcript = VOICE_SAMPLE_REF_TEXT if profile == 'default' else ''
         if snapshot is not None:
             with source.open('rb') as original, open(snapshot, 'wb', opener=_private_open) as dest:
@@ -122,6 +145,22 @@ class VoiceRegistry:
         self._validate_name(name)
         self._profiles_dir.mkdir(parents=True, exist_ok=True)
         return self._profiles_dir / f'{name}.wav'
+
+    def temporary_path(self, job_id: str, profile: str) -> Path:
+        prefix = _temporary_profile_prefix(job_id)
+        if not isinstance(profile, str) or not re.fullmatch(
+            f'{prefix}{TEMPORARY_JOB_ID_PATTERN}', profile
+        ):
+            raise ValueError('Temporary voice profile does not belong to this job')
+        return self._temporary_dir / job_id / f'{profile}.wav'
+
+    def delete_temporary_profile(self, job_id: str, profile: str) -> None:
+        path = self.temporary_path(job_id, profile)
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return
+        path.parent.rmdir()
 
     def list_profiles(self) -> list[str]:
         """Return list of available profile names including 'default'."""

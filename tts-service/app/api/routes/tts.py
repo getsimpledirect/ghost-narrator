@@ -68,7 +68,10 @@ from app.core.exceptions import InvalidArtifactError, JobStoreError
 from app.domains.job.runner import run_tts_job
 from app.domains.job.state import TERMINAL_STATES
 from app.domains.job.store import get_job_store, remove_local_download
-from app.domains.voices.registry import InvalidReferenceError, get_voice_registry
+from app.domains.voices.registry import (
+    InvalidReferenceError,
+    get_voice_registry,
+)
 from app.models.schemas import (
     APIErrorResponse,
     GenerateRequest,
@@ -240,6 +243,11 @@ async def generate(
         raise api_error(400, 'TEXT_TOO_LONG', f'Text exceeds {MAX_TEXT_LENGTH} characters')
 
     job_id = _sanitize_job_id(request.job_id)
+    voice_options = {}
+    if request.temporary_voice:
+        if request.job_id != job_id:
+            raise api_error(400, 'VOICE_PROFILE_INVALID', 'Use the original temporary voice job ID')
+        voice_options['temporary_job_id'] = job_id
     site_slug = request.site_slug or 'site'
     legacy_narration = bool(N8N_CALLBACK_URL) or job_id.startswith(
         (f'{site_slug.lower()}-pid-', f'backfill-{site_slug.lower()}-pid-')
@@ -263,6 +271,8 @@ async def generate(
         preserve_source_wording,
         mode,
     ]
+    if request.temporary_voice:
+        fingerprint_payload.append('temporary_voice')
     initial_data = {
         'status': 'queued',
         'created_at': time.time(),
@@ -278,13 +288,17 @@ async def generate(
         'verification': {'mode': mode, 'status': 'pending'},
         'progress': {'phase': 'queued'},
     }
+    if request.temporary_voice:
+        initial_data['temporary_voice'] = True
     job_store = get_job_store()
     if existing := await _read_job(job_store, job_id):
         return _existing_submission(background_tasks, job_id, existing, initial_data)
 
     registry = get_voice_registry()
     try:
-        voice = await run_in_threadpool(registry.identify, request.voice_profile, validate=True)
+        voice = await run_in_threadpool(
+            registry.identify, request.voice_profile, validate=True, **voice_options
+        )
     except FileNotFoundError as exc:
         status = 503 if request.voice_profile == 'default' else 404
         raise api_error(

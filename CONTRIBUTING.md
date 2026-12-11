@@ -1,6 +1,6 @@
-# Contributing to Ghost Narrator
+# Contributing to Vinci Narrator
 
-Thank you for your interest in contributing to Ghost Narrator!
+Thank you for your interest in contributing to Vinci Narrator!
 
 ## How to Contribute
 
@@ -44,29 +44,20 @@ Thank you for your interest in contributing to Ghost Narrator!
 - Python 3.12+ (for local testing)
 - Git
 
-### Local Development
+### Local development
+
+Follow the [standalone quick start](tts-service/QUICKSTART.md) for a compatible server. Use the [legacy setup guide](n8n/SETUP_GUIDE.md) for Ghost integration.
+
+### Running tests
+
+Run the installer and client tests from the repository root. They use fixtures and mocked HTTP. Install the Docker Compose plugin to include configuration parsing in the test run.
 
 ```bash
-# Clone the repository
-git clone https://github.com/getsimpledirect/ghost-narrator.git
-cd ghost-narrator
-
-# Copy environment template
-cp .env.example .env
-
-# Start services
-./install.sh
-# Start services
-docker compose up -d
+python -m pip install ./cli pytest
+python -m pytest -q tests
 ```
 
-### Running Tests
-
-```bash
-cd tts-service
-pip install -r requirements.txt
-pytest tests/ -v
-```
+The backend has a separate [service test suite](tts-service/README.md#running-tests).
 
 ## Code Style
 

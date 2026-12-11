@@ -1,6 +1,10 @@
-# Ghost Audio Pipeline: n8n Workflow Guide
+# Vinci Narrator with Ghost and n8n
 
 This guide explains how to import and configure the three n8n workflows that power the Ghost audio narration pipeline.
+
+Use this optional stack for existing Ghost publishing integrations. Run `./install.sh --legacy` from the repository root for the original interactive setup. Existing deployments can continue using their `.env`, Compose project name, volumes and upgrade procedure. Standalone installs use a separate Compose project and configuration.
+
+See [automation readiness](../SECURITY.md#automation-readiness) before enabling publish triggers or callbacks.
 
 ## Overview of Workflows
 
@@ -26,7 +30,7 @@ The pipeline is split into asynchronous workflows:
 4.  Opening the top-right menu (the `...` or settings gear depending on n8n version), select **Import from File**.
 5.  Select `ghost-audio-pipeline.json` from the `n8n/workflows/` directory.
 6.  Ensure no nodes show red errors. Save the workflow.
-7.  Activate the workflow using the toggle in the top right.
+7.  Keep the workflow inactive until it meets the [automation readiness requirements](../SECURITY.md#automation-readiness). Then activate it using the toggle in the top right.
 8.  Repeat steps 3-7 for `ghost-audio-callback.json`.
 9.  Optionally, repeat for `static-content-audio-pipeline.json` if you need to generate audio for static/non-Ghost content.
 
@@ -155,7 +159,7 @@ For **each** of your Ghost websites, you must tell them to alert n8n when an art
 
 ## Step 4: Testing the End-to-End Pipeline
 
-To test the entire flow:
+After both publishing workflows meet the [automation readiness requirements](../SECURITY.md#automation-readiness), test the entire flow on an approved Ghost test site.
 
 1.  Create a new post in Ghost with a few paragraphs of text.
 2.  Publish the post.

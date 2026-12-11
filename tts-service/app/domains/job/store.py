@@ -43,6 +43,7 @@ from redis.exceptions import WatchError
 from app.config import ARTIFACT_DIR_NAME, OUTPUT_DIR, REDIS_JOB_TTL, REDIS_URL
 from app.core.exceptions import JobStoreError
 from app.domains.job.state import MAX_RESUME_ATTEMPTS, TERMINAL_STATES
+from app.domains.voices.registry import get_voice_registry
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +71,20 @@ def remove_local_download(
 
 def _matches_fields(job: dict[str, Any], expected: dict[str, Any] | None) -> bool:
     return not expected or all(job.get(key) == value for key, value in expected.items())
+
+
+async def _remove_terminal_temporary_voice(job_id: str, job: dict[str, Any]) -> None:
+    if job.get('temporary_voice') is not True or job.get('status') not in TERMINAL_STATES:
+        return
+    try:
+        await asyncio.to_thread(
+            get_voice_registry().delete_temporary_profile, job_id, job.get('voice_profile')
+        )
+    except (OSError, ValueError):
+        logger.error(
+            'Could not remove the temporary voice WAV for job "%s". Check the job and voice volume.',
+            job_id,
+        )
 
 
 class JobStore:
@@ -362,6 +377,7 @@ class JobStore:
                             pipe.multi()
                             pipe.set(key, json.dumps(decoded, default=str), ex=REDIS_JOB_TTL)
                             await pipe.execute()
+                            await _remove_terminal_temporary_voice(job_id, decoded)
                             return True
                     except WatchError:
                         continue
@@ -399,7 +415,8 @@ class JobStore:
                 'data': job_data,
                 'expires_at': time.time() + self._memory_job_ttl,
             }
-            return True
+        await _remove_terminal_temporary_voice(job_id, job_data)
+        return True
 
     async def delete(self, job_id: str, *, expected_fields: dict[str, Any] | None = None) -> bool:
         """Delete a job, optionally verifying its identity atomically."""
@@ -640,6 +657,7 @@ async def reap_orphaned_jobs(job_store: JobStore) -> dict[str, int]:
 
     for job_id, job_data in jobs.items():
         status = job_data.get('status')
+        await _remove_terminal_temporary_voice(job_id, job_data)
         if status == 'cancelled' and job_data.get('local_path'):
             try:
                 await asyncio.to_thread(

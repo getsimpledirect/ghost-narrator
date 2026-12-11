@@ -63,6 +63,10 @@ class GenerateRequest(BaseModel):
         max_length=100,
         description="Name of voice profile to use for cloning. Defaults to 'default'.",
     )
+    temporary_voice: bool = Field(
+        default=False,
+        description='Use only the private reference uploaded for this job ID.',
+    )
     preserve_source_wording: bool | None = Field(
         default=None,
         description=(

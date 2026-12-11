@@ -1,6 +1,8 @@
-# Ghost Narrator — Complete Architecture & Setup Guide
+# Vinci Narrator architecture
 
-> **Automated voice-narrated audio from your Ghost CMS articles or any plain text, powered by Qwen3-TTS voice cloning and bundled Qwen3.5 LLM inference (Ollama on CPU/low VRAM, vLLM on mid/high VRAM).**
+The [standalone deployment](../tts-service/QUICKSTART.md) starts the TTS engine, Redis and a hardware probe. The Ghost/n8n, rewriting and cloud storage diagrams and setup below describe optional integrations. See the [operations guide](OPERATIONS.md) for the standalone runtime contract.
+
+Vinci Narrator uses Qwen3-TTS to generate MP3s from text and an authorized reference voice.
 
 ---
 
@@ -18,7 +20,7 @@
 10. [VRAM Budget & Resource Planning](#vram-budget--resource-planning)
 11. [Service Startup Sequence](#service-startup-sequence)
 12. [Directory Structure](#directory-structure)
-13. [Step-by-Step Setup](#step-by-step-setup)
+13. [Legacy Ghost integration setup](#legacy-ghost-integration-setup)
 14. [n8n Workflow — Node-by-Node Explanation](#n8n-workflow--node-by-node-explanation)
 15. [Ghost Webhook Configuration](#ghost-webhook-configuration)
 16. [Voice Clone Preparation](#voice-clone-preparation)
@@ -31,7 +33,7 @@
 
 ## What This Pipeline Does
 
-Ghost Narrator has two operating modes:
+Vinci Narrator supports standalone requests and optional Ghost publishing workflows.
 
 ### Mode 1: Ghost CMS Auto-Narration
 Every time you publish a post on your [Ghost](https://ghost.org/) website, the pipeline automatically:
@@ -41,8 +43,8 @@ Every time you publish a post on your [Ghost](https://ghost.org/) website, the p
 3. **Submits** the raw article text to the TTS service
 4. **Narrates** — the TTS service rewrites the article into podcast-style narration using **Qwen3.5** (via Ollama on cpu/low VRAM, or vLLM on mid/high VRAM)
 5. **Synthesises** audio using **Qwen3-TTS** with your **cloned voice** (from your reference sample)
-   - **CPU Mode**: Parallel synthesis with configurable workers (default: 4 workers, ~50-60s for 2000 words)
-   - **GPU Mode**: Sequential synthesis (~20-30s for 2000 words)
+   - **CPU mode** supports parallel synthesis with configurable workers.
+   - **GPU mode** uses the CUDA synthesis path.
 6. **Uploads** the MP3 to your configured **storage backend** (local, GCS, or S3) at a predictable path
 7. **Embeds** an HTML5 audio player back into the Ghost post (optional)
 
@@ -144,12 +146,12 @@ API endpoints are rate-limited to prevent abuse:
 
 ## Hardware Tier Detection
 
-Ghost Narrator auto-detects your hardware at startup and selects the optimal TTS model and output settings.
+Vinci Narrator detects the hardware tier and uses that tier’s default TTS model and output settings.
 
 | Tier | VRAM | TTS Model | LLM | Output Quality | Features |
 |---|---|---|---|---|---|
 | CPU only | None | Qwen3-TTS-0.6B | qwen3.5:2b | 192kbps, 48kHz | Application tier; requires a compatible image and benchmark |
-| Low | <12 GB | Qwen3-TTS-0.6B (fp32) | qwen3.5:4b (Ollama) | 192kbps, 48kHz | Compatible with all CUDA GPUs incl. older hardware |
+| Low | <12 GB | Qwen3-TTS-0.6B (fp32) | qwen3.5:4b (Ollama) | 192kbps, 48kHz | Validate support and memory fit on the selected GPU |
 | Mid | 12–18 GB | Qwen3-TTS-1.7B (fp16) | Qwen3.5-4B (vLLM fp8, 8K ctx) | 256kbps, 48kHz | RTX 3080 12GB+ / A10G, 70-word studio segments, best-of-3 per segment, response ladder, DeepFilterNet enhancement |
 | **High** | **18+ GB** | **Qwen3-TTS-1.7B (bf16)** | **Qwen/Qwen3.5-9B (vLLM fp8, 64K ctx)** | **320kbps, 48kHz, −14 LUFS** | **60-word studio segments, best-of-3 per segment, response ladder, DeepFilterNet enhancement, loudness consistency, LLM completeness, voice pre-caching** |
 
@@ -208,22 +210,9 @@ The TTS service uses a **modern uv-based Dockerfile** for deterministic and ligh
 - Integrates comprehensive health checks validating critical library imports (PyTorch, librosa).
 - Total build time: 2-5 minutes (first build), <30 seconds (cached)
 
-### Resource Requirements
+### Resource requirements
 
-**Minimum for Build:**
-- **RAM**: 8GB allocated to Docker Desktop
-- **Disk Space**: 100GB worker disk recommended for a clean CUDA build; the November 2026 L4 trial used about 61GB after image build and model setup
-- **Network**: Stable connection (~3GB download for models + packages)
-- **Time**: 2-5 minutes first build, model download can add 2-3 minutes
-
-**Runtime Resources (per docker-compose.yml):**
-- **CPU Mode (Recommended)**: 1GB RAM, 4 CPU cores per worker
-  - Parallel synthesis with configurable MAX_WORKERS
-  - Default: 4 workers = ~50-60s for 2000-word article
-  - Memory-efficient streaming concatenation for large files
-- **GPU Mode**: 3GB VRAM, 6GB RAM
-  - Sequential synthesis
-  - ~20-30s for 2000-word article
+Plan disk for CUDA image layers, model cache, output and temporary synthesis files. The November 2026 L4 trial used about 61 GB after image build and model setup. The [standalone quick start](../tts-service/QUICKSTART.md) recommends budget for a first qualification. Measure startup, peak host RAM, VRAM and disk on the intended host and image.
 
 ### Service Startup
 
@@ -272,17 +261,7 @@ no space left on device
 write /var/lib/docker: no space left on device
 ```
 
-**Solution:**
-```bash
-# Clean Docker system
-docker system prune -a --volumes
-
-# Check disk usage
-docker system df
-
-# For a clean CUDA build, use a 100GB worker disk with roughly 65GB free
-df -h
-```
+Use `docker system df` and `df -h` to locate the full filesystem. Preserve the service volumes and follow the [storage guidance](OPERATIONS.md#storage-and-recovery) before cleaning build cache.
 
 #### 4. Network Timeout
 ```
@@ -471,7 +450,7 @@ Reference encoding happens once at startup. Budget trials from observed end-to-e
 
 ### 3. Ollama / vLLM — The Script Writer
 
-Ghost Narrator bundles a **Qwen3.5 LLM** for narration rewriting. The backend is selected automatically by hardware tier:
+The optional Ghost and n8n stack can use **Qwen3.5** for narration rewriting. Its bundled backend is selected by hardware tier:
 
 | Tier | LLM Backend | Model | Context |
 |---|---|---|---|
@@ -638,7 +617,7 @@ Optional checks (skip if unavailable):
 
 ## Storage Backends
 
-Ghost Narrator supports three storage backends, configured via `STORAGE_BACKEND` in `.env`.
+Standalone uses local storage. The legacy integration uses `STORAGE_BACKEND` in `.env` to select local, GCS or S3 storage.
 
 ### Local (default)
 
@@ -677,37 +656,7 @@ Run guided setup: `bash scripts/setup-storage.sh s3`
 
 ## Voice Profiles
 
-Ghost Narrator supports multiple voice profiles stored in `tts-service/voices/`. Each profile is a subdirectory containing a `reference.wav` file.
-
-```
-tts-service/voices/
-├── default/
-│   └── reference.wav      # Default voice (used when no profile specified)
-├── host/
-│   └── reference.wav      # Alternative voice for host intros
-└── guest/
-    └── reference.wav      # Guest narrator voice
-```
-
-Set the default voice in `.env`:
-```env
-VOICE_PROFILE=default
-```
-
-Override per-request via the `voice_profile` field in the TTS API:
-```json
-{
-  "text": "Your article text...",
-  "voice_profile": "host"
-}
-```
-
-**Voice sample requirements:**
-- Format: WAV, PCM 16-bit, 22050 Hz mono
-- Duration: 5–60 seconds (longer = better quality)
-- Content: Clear speech, no background noise
-
----
+Register authorized WAVs through the [voice API](../tts-service/README.md#api-endpoints) or `vinci-narrator voices add`. A job selects a profile with `voice_profile`. Standalone stores references in the private voice volume. Legacy Compose mounts `tts-service/voices/`. In either case the default recording lives at `default/reference.wav` and named recordings at `profiles/NAME.wav` within the voice directory.
 
 ## VRAM Budget & Resource Planning
 
@@ -716,7 +665,7 @@ This is the most critical concern. Here's the breakdown by hardware tier:
 | Tier | VRAM | Components | Total VRAM | Total RAM | Notes |
 |---|---|---|---|---|---|
 | CPU only | 0 GB | Ollama (CPU) + TTS (CPU) + n8n + Redis | 0 GB | ~4 GB | Any machine with 4+ cores |
-| Low (4–12 GB) | 4–12 GB | Ollama (GPU) + TTS-0.6B fp32 (GPU) + n8n + Redis | ~4–6 GB | ~6 GB | All CUDA GPUs; fp32 avoids fp16 overflow on older hardware |
+| Low (4–12 GB) | 4–12 GB | Ollama (GPU) + TTS-0.6B fp32 (GPU) + n8n + Redis | ~4–6 GB | ~6 GB | Validate fp32 runtime and memory fit on the selected GPU |
 | Mid (12–18 GB) | 12–18 GB | vLLM (GPU) + TTS-1.7B fp16 (GPU) + n8n + Redis | ~10–14 GB | ~8 GB | RTX 3080 12GB+ / A10G |
 | High (18+ GB) | 18+ GB | vLLM (GPU) + TTS-1.7B bf16 (GPU) + n8n + Redis | ~15–20 GB | ~10 GB | A100 / RTX 4090 / L4 |
 
@@ -730,12 +679,12 @@ This is the most critical concern. Here's the breakdown by hardware tier:
 | Ollama (qwen3.5:2b Q4_K_M, CPU) | 0 GB | ~1.7 GB | CPU_ONLY LLM |
 | Qwen3-TTS-1.7B bf16 (GPU) | ~5.1 GB | ~6 GB | HIGH_VRAM — Tensor Core speedup with fp32-equivalent exponent range |
 | Qwen3-TTS-1.7B fp16 (GPU) | ~5.1 GB | ~6 GB | MID_VRAM TTS model |
-| Qwen3-TTS-0.6B fp32 (GPU) | ~1.2 GB | ~3 GB | LOW_VRAM tier — fp32 for stability on all CUDA GPUs |
+| Qwen3-TTS-0.6B fp32 (GPU) | ~1.2 GB | ~3 GB | LOW_VRAM tier uses fp32 |
 | Qwen3-TTS (CPU mode) | 0 GB VRAM | ~1 GB | **Recommended for most setups** |
 | Redis | 0 GB VRAM | ~50 MB | Persistent job storage |
 | n8n | 0 GB VRAM | up to 2 GB | Workflow orchestration (2 GB container limit) |
 
-**Recommendation:** For most setups, run TTS on CPU with `MAX_WORKERS=4` and Ollama on GPU. This gives fast LLM inference while keeping TTS stable and memory-efficient.
+These figures describe the earlier combined LLM and TTS stack. Measure memory on the intended GPU and image. For standalone, follow the [current service guidance](OPERATIONS.md#install-and-manage-the-private-stack).
 
 **RAM budget (CPU TTS mode):**
 - Ollama: ~2 GB (GPU) or ~4 GB (CPU)
@@ -797,7 +746,7 @@ ghost-narrator/
 ├── NOTICE                         # Third-party attribution
 ├── README.md                      # Project overview
 ├── SECURITY.md
-├── install.sh                     # One-command installer (GPU detection, .env setup)
+├── install.sh                     # Standalone installer and legacy entry point
 │
 ├── docs/
 │   └── ARCHITECTURE.md            # This architecture document
@@ -900,7 +849,7 @@ ghost-narrator/
 
 ---
 
-## Step-by-Step Setup
+## Legacy Ghost integration setup
 
 ### Step 1: Clone / Copy Files to Your Machine
 
@@ -1370,7 +1319,7 @@ In n8n UI, open the workflow → click **"Test Workflow"** → manually trigger 
 
 ## Backfilling Audio for Existing Posts
 
-The Ghost Narrator pipeline processes articles automatically when they are published. For posts that existed before the pipeline was set up, the `scripts/backfill-audio` scripts submit the same n8n pipeline retroactively — discovering posts that need narration, triggering all of them, and exiting. The TTS service then processes them serially on the GPU while you monitor or walk away.
+When the optional Ghost publication workflow is enabled, it submits articles after the publish webhook. For posts that existed before the pipeline was set up, the `scripts/backfill-audio` scripts submit the same n8n pipeline retroactively — discovering posts that need narration, triggering all of them, and exiting. The TTS service then processes them serially on the GPU while you monitor or walk away.
 
 ### When to Use This
 
@@ -1474,25 +1423,6 @@ The script will list every post that would be queued, then exit without triggeri
 
 ---
 
-## Cost Analysis
+## Cost analysis
 
-| Component | Cost | Notes |
-|---|---|---|
-| Compute | Existing | Your machine or VM |
-| n8n | $0 | Open source, runs in Docker |
-| Qwen3-TTS | $0 | Open source, runs locally |
-| Ollama + Qwen3.5 (cpu/low VRAM) | $0 | Bundled, runs locally |
-| vLLM + Qwen3.5 (mid/high VRAM) | $0 | Bundled, runs locally |
-| Storage (local) | $0 | Files on disk |
-| Storage (GCS) | ~$0.02/GB/month | 1000 articles × 5MB avg = 5GB = $0.10/month |
-| Storage (S3) | ~$0.023/GB/month | Similar to GCS |
-| Egress | ~$0.08/GB | Pay for bandwidth when people listen |
-| Redis | $0 | Open source, runs in Docker |
-| **Total new monthly cost** | **~$0–$2.00** | Depends on storage backend and traffic |
-
-Compare to alternatives:
-- ElevenLabs: ~$5–22/month, no voice persistence, limited minutes
-- Google Cloud TTS: ~$4 per 1 million characters, no voice cloning
-- AWS Polly: similar to Google Cloud TTS
-
-**Your marginal cost per article is essentially $0** — the compute is your own hardware.
+Self-hosted costs depend on the actual GPU allocation, host, storage, network and workload. Rewriting and cloud storage affect the optional integration budget. Use observed runtime and storage on your approved deployment to estimate costs.
