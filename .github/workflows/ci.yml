@@ -46,6 +46,13 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version
+          ffprobe -version
+
       - name: Install dependencies
         working-directory: tts-service
         run: pip install -r requirements.txt
