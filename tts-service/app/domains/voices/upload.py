@@ -27,9 +27,11 @@ Validates and saves reference WAV files.
 """
 
 from __future__ import annotations
+
 import logging
 import shutil
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 try:
     import soundfile as sf
@@ -40,6 +42,7 @@ except ImportError:
     SOUNDFILE_AVAILABLE = False
 
 from app.core.exceptions import TTSEngineError
+from app.domains.voices.registry import reference_fingerprint
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +51,7 @@ MAX_DURATION_S = 120.0
 MIN_SAMPLE_RATE = 16000
 
 
-def validate_and_save(source_path: Path, dest_path: Path) -> None:
+def validate_and_save(source_path: Path, dest_path: Path, *, overwrite: bool = True) -> str:
     """Validate WAV file quality and save to dest_path. Raises TTSEngineError on failure."""
     if not SOUNDFILE_AVAILABLE:
         raise TTSEngineError('soundfile library not installed - cannot validate audio')
@@ -57,6 +60,9 @@ def validate_and_save(source_path: Path, dest_path: Path) -> None:
         info = sf.info(str(source_path))
     except Exception as e:
         raise TTSEngineError(f'Cannot read audio file: {e}') from e
+
+    if info.format not in ('WAV', 'WAVEX', 'RF64'):
+        raise TTSEngineError('Reference audio must use the WAV format')
 
     duration = info.frames / info.samplerate
     if duration < MIN_DURATION_S:
@@ -71,10 +77,26 @@ def validate_and_save(source_path: Path, dest_path: Path) -> None:
         )
 
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source_path, dest_path)
+    with NamedTemporaryFile(dir=dest_path.parent, delete=False) as staged:
+        staged_path = Path(staged.name)
+    try:
+        shutil.copyfile(source_path, staged_path)
+        from app.domains.voices.validate import validate_reference_wav
+
+        if errors := validate_reference_wav(str(staged_path)):
+            raise TTSEngineError('Reference WAV failed quality validation', details=errors[-1])
+        with staged_path.open('rb') as audio:
+            reference_id = reference_fingerprint(audio)
+        if overwrite:
+            staged_path.replace(dest_path)
+        else:
+            dest_path.hardlink_to(staged_path)
+    finally:
+        staged_path.unlink(missing_ok=True)
     logger.info(
         'Voice profile saved: %s (%.1fs, %d Hz)',
         dest_path.name,
         duration,
         info.samplerate,
     )
+    return reference_id

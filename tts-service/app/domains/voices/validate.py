@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+from typing import BinaryIO
 
 import numpy as np
 
@@ -37,7 +38,7 @@ _MAX_DURATION_S: float = 120.0
 _MAX_NOISE_FLOOR_DBFS: float = -55.0  # quietest 5% of frames must be below this
 
 
-def validate_reference_wav(path: str) -> list[str]:
+def validate_reference_wav(path: str | BinaryIO) -> list[str]:
     """Validate a reference WAV file for voice cloning suitability.
 
     Returns a list of error strings. Empty list = valid.
@@ -49,25 +50,28 @@ def validate_reference_wav(path: str) -> list[str]:
     """
     errors: list[str] = []
 
-    if not os.path.exists(path):
+    if isinstance(path, str) and not os.path.exists(path):
         errors.append(f'Reference WAV not found: {path}')
         return errors
 
     try:
         import soundfile as sf
 
-        data, sr = sf.read(path, dtype='float32', always_2d=False)
+        with sf.SoundFile(path) as audio:
+            if audio.format not in ('WAV', 'WAVEX', 'RF64'):
+                return ['Reference audio does not use the WAV format']
+            sr = audio.samplerate
+            duration_s = audio.frames / sr
+            if duration_s < _MIN_DURATION_S:
+                return [f'Reference WAV too short: {duration_s:.1f}s (minimum {_MIN_DURATION_S}s)']
+            if duration_s > _MAX_DURATION_S:
+                return [f'Reference WAV too long: {duration_s:.1f}s (maximum {_MAX_DURATION_S}s)']
+            data = audio.read(dtype='float32', always_2d=False)
         if data.ndim > 1:
             data = data.mean(axis=1)
     except Exception as exc:
         errors.append(f'Cannot read reference WAV ({path}): {exc}')
         return errors
-
-    duration_s = len(data) / sr
-    if duration_s < _MIN_DURATION_S:
-        errors.append(f'Reference WAV too short: {duration_s:.1f}s (minimum {_MIN_DURATION_S}s)')
-    if duration_s > _MAX_DURATION_S:
-        errors.append(f'Reference WAV too long: {duration_s:.1f}s (maximum {_MAX_DURATION_S}s)')
 
     # Noise floor: compute RMS of 50ms frames, take 5th percentile as noise estimate
     frame_size = int(sr * 0.050)

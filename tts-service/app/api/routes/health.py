@@ -38,11 +38,12 @@ from app.cache.redis_cache import get_cache
 from app.config import DEVICE, MAX_WORKERS, STORAGE_BACKEND, VOICE_SAMPLE_PATH
 from app.core.hardware import ENGINE_CONFIG, get_hardware_info
 from app.core.tts_engine import get_tts_engine
-from app.domains.storage import get_storage_backend
-from app.models.schemas import HealthResponse
-from app.domains.job.store import get_job_store
 from app.domains.job.notification import get_http_client
+from app.domains.job.store import get_job_store
+from app.domains.storage import get_storage_backend
 from app.domains.synthesis.service import get_executor
+from app.domains.voices.registry import get_voice_registry
+from app.models.schemas import HealthResponse, ReadinessResponse
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +65,7 @@ async def health() -> HealthResponse:
     engine = get_tts_engine()
     model_ok = engine.is_ready
     tts_engine_ready = engine.is_ready
-    is_healthy = voice_ok and model_ok
+    is_healthy = get_voice_registry().has_references() and model_ok
 
     job_store = get_job_store()
     jobs_count = -1
@@ -99,22 +100,20 @@ async def health() -> HealthResponse:
 @router.get(
     '/health/ready',
     summary='Readiness probe',
-    description='Kubernetes readiness probe. Returns 200 if the service is ready to accept traffic.',
+    response_model=ReadinessResponse,
+    response_model_exclude_none=True,
+    description='Returns 200 when the model is loaded. Voice availability is reported separately.',
+    responses={503: {'model': ReadinessResponse, 'description': 'Model not yet available'}},
 )
 async def readiness(response: Response) -> dict[str, Any]:
     """Kubernetes readiness probe endpoint."""
     engine = get_tts_engine()
-    voice_ok = Path(VOICE_SAMPLE_PATH).exists()
 
     if not engine.is_ready:
         response.status_code = 503
         return {'ready': False, 'reason': 'TTS engine not loaded'}
 
-    if not voice_ok:
-        response.status_code = 503
-        return {'ready': False, 'reason': 'Voice sample not found'}
-
-    return {'ready': True}
+    return {'ready': True, 'voice_available': get_voice_registry().has_references()}
 
 
 @router.get(

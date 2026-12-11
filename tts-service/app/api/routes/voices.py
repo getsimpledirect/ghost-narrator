@@ -23,32 +23,41 @@
 """Voice profile management endpoints."""
 
 from __future__ import annotations
+
+import shutil
 import tempfile
 from pathlib import Path
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
-from fastapi.responses import JSONResponse
-from app.api.dependencies import require_api_key
-from app.domains.voices.registry import VoiceRegistry
-from app.config import VOICE_SAMPLE_PATH
 
-router = APIRouter(prefix='/voices', tags=['Voices'], dependencies=[Depends(require_api_key)])
+from fastapi import APIRouter, Depends, File, Query, UploadFile
+
+from app.api.dependencies import AUTH_ERROR_RESPONSES, api_error, require_api_key
+from app.domains.voices.registry import get_voice_registry
+from app.models.schemas import (
+    APIErrorResponse,
+    VoiceDeleteResponse,
+    VoiceListResponse,
+    VoiceUploadResponse,
+)
+
+router = APIRouter(
+    prefix='/voices',
+    tags=['Voices'],
+    dependencies=[Depends(require_api_key)],
+    responses=AUTH_ERROR_RESPONSES,
+)
 
 
-def _get_registry() -> VoiceRegistry:
-    voices_dir = Path(VOICE_SAMPLE_PATH).parent.parent
-    return VoiceRegistry(voices_dir)
-
-
-def _validate_and_save(source_path: Path, dest_path: Path) -> None:
+def _validate_and_save(source_path: Path, dest_path: Path, *, overwrite: bool) -> str:
     """Lazy import wrapper for validate_and_save."""
     from app.domains.voices.upload import validate_and_save
 
-    return validate_and_save(source_path, dest_path)
+    return validate_and_save(source_path, dest_path, overwrite=overwrite)
 
 
 @router.get(
     '',
     summary='List voice profiles',
+    response_model=VoiceListResponse,
     description='Returns all registered voice profiles. The `default` profile is always present.',
     responses={
         200: {'description': 'Available voice profiles'},
@@ -58,7 +67,7 @@ def _validate_and_save(source_path: Path, dest_path: Path) -> None:
 )
 def list_voices():
     """List all available voice profiles."""
-    registry = _get_registry()
+    registry = get_voice_registry()
     profiles = registry.list_profiles()
     return {'profiles': profiles, 'count': len(profiles)}
 
@@ -66,75 +75,90 @@ def list_voices():
 @router.post(
     '/upload',
     summary='Upload a voice profile',
+    response_model=VoiceUploadResponse,
     description=(
-        'Upload a WAV file to register a new named voice profile. '
-        'The file must be a valid WAV (5–120 seconds recommended). '
+        'Upload or atomically replace a named voice profile. '
+        'Use an authorized WAV (5–120 seconds, at least 16 kHz). '
         'Once uploaded, reference it in synthesis requests via `voice_profile`. '
         'The `default` profile name is reserved.'
     ),
     status_code=201,
     responses={
         201: {'description': 'Voice profile created'},
-        400: {'description': 'Invalid profile name, reserved name, or non-WAV file'},
-        401: {'description': 'Missing Authorization header'},
-        403: {'description': 'Invalid API key'},
-        422: {'description': 'Audio file failed validation'},
+        400: {
+            'model': APIErrorResponse,
+            'description': 'Invalid profile name, reserved name, or non-WAV file',
+        },
+        409: {
+            'model': APIErrorResponse,
+            'description': 'Profile already exists and overwrite is false',
+        },
+        422: {'model': APIErrorResponse, 'description': 'Audio file failed validation'},
     },
 )
-async def upload_voice(name: str, file: UploadFile = File(...)):
-    """Upload a new voice reference WAV and register it as a named profile."""
-    if not name.replace('-', '').replace('_', '').isalnum():
-        raise HTTPException(
-            status_code=400,
-            detail='Profile name must be alphanumeric (hyphens/underscores allowed)',
-        )
+def upload_voice(
+    name: str,
+    file: UploadFile = File(...),
+    overwrite: bool = Query(True, description='Set false to require an unused profile name.'),
+):
+    """Upload a WAV reference for a named profile."""
     if name == 'default':
-        raise HTTPException(
-            status_code=400,
-            detail='Use voices/default/reference.wav to update the default voice',
-        )
+        raise api_error(400, 'VOICE_PROFILE_RESERVED', 'Configure the default voice on the server')
     if not file.filename or not file.filename.lower().endswith('.wav'):
-        raise HTTPException(status_code=400, detail='Only WAV files are accepted')
+        raise api_error(400, 'VOICE_FORMAT_INVALID', 'Only WAV files are accepted')
 
-    registry = _get_registry()
-    dest = registry.profile_path(name)
-
-    with tempfile.NamedTemporaryFile(suffix='.wav', delete=False) as tmp:
-        tmp.write(await file.read())
-        tmp_path = Path(tmp.name)
-
+    registry = get_voice_registry()
     try:
-        _validate_and_save(tmp_path, dest)
-    except Exception as e:
-        raise HTTPException(status_code=422, detail=str(e))
-    finally:
-        tmp_path.unlink(missing_ok=True)
+        dest = registry.profile_path(name)
+    except ValueError as exc:
+        raise api_error(400, 'VOICE_PROFILE_INVALID', str(exc)) from exc
 
-    return JSONResponse({'profile': name, 'status': 'created'}, status_code=201)
+    with tempfile.NamedTemporaryFile(suffix='.wav') as tmp:
+        shutil.copyfileobj(file.file, tmp)
+        tmp.flush()
+        try:
+            reference_id = _validate_and_save(Path(tmp.name), dest, overwrite=overwrite)
+        except FileExistsError as exc:
+            raise api_error(409, 'VOICE_PROFILE_EXISTS', 'Voice profile already exists') from exc
+        except Exception as exc:
+            raise api_error(
+                422, 'VOICE_REFERENCE_INVALID', 'Reference WAV failed audio validation'
+            ) from exc
+
+    from app.core.tts_engine import get_tts_engine
+
+    get_tts_engine().invalidate_voice(name)
+    return VoiceUploadResponse(profile=name, status='created', voice_reference_id=reference_id)
 
 
 @router.delete(
     '/{name}',
     summary='Delete a voice profile',
+    response_model=VoiceDeleteResponse,
     description=(
         'Permanently delete a named voice profile and its reference WAV. '
         'The `default` profile cannot be deleted.'
     ),
     responses={
         200: {'description': 'Voice profile deleted'},
-        400: {'description': 'Cannot delete the default profile'},
-        401: {'description': 'Missing Authorization header'},
-        403: {'description': 'Invalid API key'},
-        404: {'description': 'No voice profile found with the given name'},
+        400: {'model': APIErrorResponse, 'description': 'Cannot delete the default profile'},
+        404: {
+            'model': APIErrorResponse,
+            'description': 'No voice profile found with the given name',
+        },
     },
 )
 def delete_voice(name: str):
     """Delete a named voice profile."""
-    registry = _get_registry()
+    registry = get_voice_registry()
     try:
         registry.delete_profile(name)
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise api_error(400, 'VOICE_PROFILE_INVALID', str(e)) from e
     except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise api_error(404, 'VOICE_PROFILE_NOT_FOUND', str(e)) from e
+
+    from app.core.tts_engine import get_tts_engine
+
+    get_tts_engine().invalidate_voice(name)
     return {'profile': name, 'status': 'deleted'}

@@ -43,6 +43,22 @@ def job_store():
     return store
 
 
+async def test_cleans_pending_cancelled_download_after_restart(job_store, tmp_path, monkeypatch):
+    monkeypatch.setattr('app.domains.job.store.OUTPUT_DIR', tmp_path)
+    artifact_dir = tmp_path / '.artifacts'
+    artifact_dir.mkdir()
+    for job_id, status in [('cancelled-job', 'cancelled'), ('completed-job', 'completed')]:
+        path = artifact_dir / f'{job_id}-fixture.mp3'
+        path.write_bytes(b'synthetic audio')
+        await job_store.create_if_not_exists(job_id, {'status': status, 'local_path': str(path)})
+
+    assert await reap_orphaned_jobs(job_store) == {}
+
+    assert not (artifact_dir / 'cancelled-job-fixture.mp3').exists()
+    assert (await job_store.get('cancelled-job'))['status'] == 'cancelled'
+    assert (artifact_dir / 'completed-job-fixture.mp3').is_file()
+
+
 @pytest.fixture
 def schedule_recorder(monkeypatch):
     """Capture scheduled resume tasks without executing them.
@@ -82,6 +98,8 @@ def _make_job(**fields) -> dict:
         'gcs_object_path': 'audio/articles/site/job.mp3',
         'site_slug': 'site',
         'resume_count': 0,
+        'voice_profile': 'fixture-name',
+        'voice_reference_id': 'test-reference-identity',
     }
     base.update(fields)
     return base
@@ -128,6 +146,16 @@ class TestReaperResumesQueuedJobs:
 
         record = await job_store.get('job-1')
         assert int(record['resume_count']) == 2
+
+
+async def test_pre_pin_queued_job_requires_new_submission(job_store, schedule_recorder):
+    await job_store.set('legacy-job', _make_job(voice_reference_id=None))
+
+    assert await reap_orphaned_jobs(job_store) == {'failed_voice_unbound': 1}
+    assert not schedule_recorder
+    record = await job_store.get('legacy-job')
+    assert record['status'] == 'failed'
+    assert 'new job ID' in record['error']
 
 
 class TestReaperFailsBudgetExceeded:
@@ -273,6 +301,19 @@ class TestReaperLeavesTerminalAlone:
         assert counts == {}
         assert await job_store.get('job-1') == original
 
+    async def test_restart_releases_interrupted_terminal_cleanup(
+        self, job_store, schedule_recorder
+    ):
+        await job_store.set('job-1', _make_job(status='deleted', cleanup_token='old-request'))
+
+        counts = await reap_orphaned_jobs(job_store)
+
+        assert counts == {'released_cleanup_claims': 1}
+        assert not schedule_recorder
+        recovered = await job_store.get('job-1')
+        assert recovered['status'] == 'deleted'
+        assert recovered['cleanup_token'] is None
+
 
 class TestReaperEdgeCases:
     """Empty store, missing status, mixed populations."""
@@ -346,11 +387,11 @@ class TestReaperResilience:
         original_update = job_store.update
         call_count = {'n': 0}
 
-        async def maybe_failing_update(job_id, updates):
+        async def maybe_failing_update(job_id, updates, **kwargs):
             call_count['n'] += 1
             if job_id == 'bad-job':
                 raise RuntimeError('update failed for bad-job')
-            await original_update(job_id, updates)
+            return await original_update(job_id, updates, **kwargs)
 
         monkeypatch.setattr(job_store, 'update', maybe_failing_update)
 

@@ -29,11 +29,13 @@ import logging
 import math
 import os
 import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
 
-from app.config import DEVICE, SELECTED_TTS_MODEL, VOICE_SAMPLE_REF_TEXT
+from app.config import DEVICE, SELECTED_TTS_MODEL
 from app.core.exceptions import SynthesisError, TTSEngineError, VoiceSampleNotFoundError
+from app.domains.voices.registry import VoiceReference, get_voice_registry
 
 logger = logging.getLogger(__name__)
 
@@ -76,11 +78,7 @@ class TTSEngine:
     """Singleton Qwen3-TTS engine with voice cloning support."""
 
     def initialize(self) -> None:
-        """Load Qwen3-TTS model into memory and pre-compute voice reference.
-
-        Called once at startup. Caches the default voice reference embedding
-        so per-job synthesis doesn't repeat the expensive load_reference call.
-        """
+        """Load Qwen3-TTS independently of the available voice profiles."""
         with self._lock:
             if self._ready:
                 return
@@ -179,40 +177,6 @@ class TTSEngine:
                         compile_exc,
                     )
 
-                # Pre-compute and cache the default voice clone prompt
-                from app.config import VOICE_SAMPLE_PATH
-
-                voice_path = Path(VOICE_SAMPLE_PATH)
-                if voice_path.exists():
-                    logger.info('Pre-computing voice clone prompt: %s', voice_path)
-                    # Use ICL mode when a reference transcription is provided (better quality).
-                    # Fall back to x-vector-only mode when ref_text is empty — ICL mode
-                    # raises an error if ref_text is empty or missing.
-                    use_x_vector_only = not bool(VOICE_SAMPLE_REF_TEXT)
-                    self._cached_voice_prompt = self._model.create_voice_clone_prompt(
-                        str(voice_path),
-                        ref_text=VOICE_SAMPLE_REF_TEXT,
-                        x_vector_only_mode=use_x_vector_only,
-                    )
-                    self._cached_voice_path = str(voice_path)
-                    logger.info(
-                        'Voice clone prompt cached (mode: %s)',
-                        'x-vector-only' if use_x_vector_only else 'ICL',
-                    )
-                    # Pre-compute reference F0 for per-chunk speaker-drift gating
-                    try:
-                        from app.domains.synthesis.quality_check import _estimate_median_f0
-
-                        self._reference_f0 = _estimate_median_f0(str(voice_path))
-                        logger.info('Reference voice F0: %.0f Hz', self._reference_f0 or 0)
-                    except Exception as _f0_exc:
-                        logger.debug('Reference F0 computation failed (non-fatal): %s', _f0_exc)
-                else:
-                    logger.warning(
-                        'Voice sample not found at %s — will load per-job',
-                        voice_path,
-                    )
-
                 # cuDNN benchmark mode — searches for the fastest conv algorithm for
                 # each input shape on first call, reuses it thereafter. Seed-driven
                 # variant diversity in best_of_n is unaffected (it lives above the
@@ -272,8 +236,53 @@ class TTSEngine:
 
     @property
     def reference_f0(self) -> float | None:
-        """Median F0 of the reference voice sample, Hz. None if not yet computed."""
-        return self._reference_f0
+        """Most recently prepared default voice F0, for legacy callers."""
+        with self._voice_cache_lock:
+            cached = self._voice_cache.get('default')
+            return cached[2] if cached else None
+
+    def invalidate_voice(self, profile: str) -> None:
+        with self._voice_cache_lock:
+            self._voice_cache.pop(profile, None)
+            self._voice_cache_version += 1
+
+    def reference_f0_for(self, voice: VoiceReference) -> float | None:
+        with self._synthesis_lock:
+            _, f0 = self._prepare_voice(voice)
+            return f0
+
+    def _prepare_voice(self, voice: VoiceReference) -> tuple[object, float | None]:
+        """Build the prompt and measure pitch from the same pinned audio."""
+        with self._voice_cache_lock:
+            cached = self._voice_cache.get(voice.profile)
+            version = self._voice_cache_version
+            if cached is not None and cached[0] == voice.reference_id:
+                self._voice_cache.move_to_end(voice.profile)
+                return cached[1], cached[2]
+
+        prompt = self._model.create_voice_clone_prompt(
+            str(voice.path), ref_text=voice.transcript, x_vector_only_mode=not voice.transcript
+        )
+        from app.domains.synthesis.quality_check import _estimate_median_f0
+
+        try:
+            f0 = _estimate_median_f0(str(voice.path))
+        except Exception:
+            f0 = None
+        with self._voice_cache_lock:
+            if version == self._voice_cache_version:
+                self._voice_cache[voice.profile] = (voice.reference_id, prompt, f0)
+                self._voice_cache.move_to_end(voice.profile)
+                if len(self._voice_cache) > 16:
+                    self._voice_cache.popitem(last=False)
+        return prompt, f0
+
+    def _prompt_for(self, voice: VoiceReference | Path):
+        if isinstance(voice, VoiceReference):
+            return self._prepare_voice(voice)[0]
+        return self._model.create_voice_clone_prompt(
+            str(voice), ref_text='', x_vector_only_mode=True
+        )
 
     def synthesize_to_file(
         self,
@@ -282,7 +291,7 @@ class TTSEngine:
         voice_path_or_job_id: str | Path = '',
         job_id: str = '',
         generation_kwargs: Optional[dict] = None,
-        voice_override: Optional[str] = None,
+        voice_override: VoiceReference | str | None = None,
     ) -> str:
         """Synthesize text to WAV using voice_path as reference.
 
@@ -303,58 +312,39 @@ class TTSEngine:
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # Determine voice_path — voice_override wins over voice_path_or_job_id
-        # and the VOICE_SAMPLE_PATH default.
-        from app.config import VOICE_SAMPLE_PATH
-
         actual_job_id = job_id
+        voice: VoiceReference | Path
         if voice_override:
-            voice_path = Path(voice_override)
-            # voice_path_or_job_id is treated as job_id only when voice_override is set
-            if voice_path_or_job_id and not Path(str(voice_path_or_job_id)).exists():
-                actual_job_id = str(voice_path_or_job_id)
+            voice = (
+                voice_override
+                if isinstance(voice_override, VoiceReference)
+                else Path(voice_override)
+            )
+            actual_job_id = job_id or str(voice_path_or_job_id)
         else:
-            voice_path = Path(VOICE_SAMPLE_PATH)
-            if voice_path_or_job_id:
-                vp = Path(str(voice_path_or_job_id))
-                if vp.exists() and vp.suffix.lower() in ('.wav', '.mp3'):
-                    voice_path = vp
-                else:
-                    actual_job_id = str(voice_path_or_job_id)
-
-        if not voice_path.exists():
-            raise VoiceSampleNotFoundError(f'Voice sample not found: {voice_path}')
+            candidate = Path(voice_path_or_job_id)
+            if voice_path_or_job_id and candidate.suffix.lower() in ('.wav', '.mp3'):
+                voice = candidate
+            else:
+                actual_job_id = job_id or str(voice_path_or_job_id)
+                try:
+                    voice = get_voice_registry().identify('default')
+                except FileNotFoundError as exc:
+                    raise VoiceSampleNotFoundError('Default voice sample is unavailable') from exc
+        path = voice.path if isinstance(voice, VoiceReference) else voice
+        if not path.is_file():
+            raise VoiceSampleNotFoundError('Selected voice sample is unavailable')
 
         try:
             import soundfile as sf
+
             from app.config import TTS_LANGUAGE
 
             if actual_job_id and actual_job_id in self._cancelled_jobs:
                 raise SynthesisError(f'Job {actual_job_id} was cancelled')
 
             with self._synthesis_lock:
-                voice_path_str = str(voice_path)
-                # Reuse cached prompt when the same reference voice is used on
-                # every call (the common case — consistent reference conditioning).
-                # An explicit voice_override forces a fresh prompt build, which
-                # costs ~0.5s vs ~30s synthesis — an acceptable overhead.
-                if (
-                    voice_path_str == self._cached_voice_path
-                    and self._cached_voice_prompt is not None
-                ):
-                    prompt = self._cached_voice_prompt
-                else:
-                    use_x_vector_only = not bool(VOICE_SAMPLE_REF_TEXT)
-                    prompt = self._model.create_voice_clone_prompt(
-                        voice_path_str,
-                        ref_text=VOICE_SAMPLE_REF_TEXT,
-                        x_vector_only_mode=use_x_vector_only,
-                    )
-                    # Only cache when no explicit override — overrides are rare
-                    # and caching each one would pollute the cache slot.
-                    if not voice_override:
-                        self._cached_voice_prompt = prompt
-                        self._cached_voice_path = voice_path_str
+                prompt = self._prompt_for(voice)
                 # Strip None values; extract seed before forwarding to the model
                 gen_kw = {k: v for k, v in (generation_kwargs or {}).items() if v is not None}
                 seed = gen_kw.pop('seed', None)
@@ -400,17 +390,9 @@ class TTSEngine:
                         'fp16 NaN/inf detected during synthesis — casting model to fp32 and retrying'
                     )
                     self._model = self._model.to(torch.float32)
-                    # Invalidate cached voice prompt: it was computed under fp16 weights
-                    self._cached_voice_prompt = None
-                    self._cached_voice_path = None
-                    use_x_vector_only = not bool(VOICE_SAMPLE_REF_TEXT)
-                    prompt = self._model.create_voice_clone_prompt(
-                        voice_path_str,
-                        ref_text=VOICE_SAMPLE_REF_TEXT,
-                        x_vector_only_mode=use_x_vector_only,
-                    )
-                    self._cached_voice_prompt = prompt
-                    self._cached_voice_path = voice_path_str
+                    with self._voice_cache_lock:
+                        self._voice_cache.clear()
+                    prompt = self._prompt_for(voice)
                     wavs, sr = self._model.generate_voice_clone(
                         text=text,
                         language=TTS_LANGUAGE,
@@ -463,9 +445,9 @@ def get_tts_engine() -> TTSEngine:
             _engine._lock = threading.Lock()
             _engine._synthesis_lock = threading.Lock()
             _engine._cancelled_jobs: set[str] = set()
-            _engine._cached_voice_path: Optional[str] = None
-            _engine._cached_voice_prompt = None
-            _engine._reference_f0: float | None = None
+            _engine._voice_cache = OrderedDict()
+            _engine._voice_cache_lock = threading.Lock()
+            _engine._voice_cache_version = 0
     return _engine
 
 

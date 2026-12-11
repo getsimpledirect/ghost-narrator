@@ -24,12 +24,25 @@
 
 from __future__ import annotations
 
+from secrets import compare_digest
+
 from fastapi import HTTPException, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.config import TTS_API_KEY
+from app.models.schemas import APIErrorResponse
 
 _bearer = HTTPBearer(auto_error=False, scheme_name='API Key')
+
+
+AUTH_ERROR_RESPONSES = {
+    401: {'model': APIErrorResponse, 'description': 'Missing bearer token'},
+    403: {'model': APIErrorResponse, 'description': 'Invalid bearer token'},
+}
+
+
+def api_error(status: int, code: str, message: str) -> HTTPException:
+    return HTTPException(status_code=status, detail={'code': code, 'message': message})
 
 
 async def require_api_key(
@@ -43,11 +56,8 @@ async def require_api_key(
     Open endpoints (health, metrics) should NOT include this dependency.
     """
     if not TTS_API_KEY:
-        raise HTTPException(
-            status_code=503,
-            detail='Service not configured: TTS_API_KEY is not set',
-        )
+        raise api_error(503, 'AUTH_UNAVAILABLE', 'Service API key is not configured')
     if credentials is None:
-        raise HTTPException(status_code=401, detail='Authorization header required')
-    if credentials.credentials != TTS_API_KEY:
-        raise HTTPException(status_code=403, detail='Invalid API key')
+        raise api_error(401, 'AUTH_REQUIRED', 'Authorization header required')
+    if not compare_digest(credentials.credentials.encode(), TTS_API_KEY.encode()):
+        raise api_error(403, 'AUTH_INVALID', 'Invalid API key')

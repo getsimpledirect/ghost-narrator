@@ -28,44 +28,64 @@ Endpoints for text-to-speech generation, job status, and audio download.
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
 import logging
+import os
+import stat
 import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, BinaryIO, Optional
 
+import anyio
 from fastapi import (
     APIRouter,
     BackgroundTasks,
     Body,
     Depends,
     HTTPException,
-    Path as FastApiPath,
     Query,
 )
+from fastapi import Path as FastApiPath
 from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
+from starlette.types import Receive, Scope, Send
 
-from app.api.dependencies import require_api_key
+from app.api.dependencies import AUTH_ERROR_RESPONSES, api_error, require_api_key
 from app.config import (
     GCS_AUDIO_PREFIX,
     MAX_JOB_ID_LENGTH,
     MAX_TEXT_LENGTH,
+    N8N_CALLBACK_URL,
     OUTPUT_DIR,
+    RESERVED_OUTPUT_DIRS,
     VALID_JOB_ID_PATTERN,
-    VOICE_SAMPLE_PATH,
 )
+from app.core.exceptions import InvalidArtifactError, JobStoreError
+from app.domains.job.runner import run_tts_job
+from app.domains.job.state import TERMINAL_STATES
+from app.domains.job.store import get_job_store, remove_local_download
+from app.domains.voices.registry import InvalidReferenceError, get_voice_registry
 from app.models.schemas import (
+    APIErrorResponse,
     GenerateRequest,
     GenerateResponse,
+    JobDeleteResponse,
     JobListResponse,
     StatusResponse,
 )
-from app.domains.job.store import get_job_store
-from app.domains.job.runner import run_tts_job
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix='/tts', tags=['TTS'], dependencies=[Depends(require_api_key)])
+router = APIRouter(
+    prefix='/tts',
+    tags=['TTS'],
+    dependencies=[Depends(require_api_key)],
+    responses=AUTH_ERROR_RESPONSES,
+)
 
 
 def _sanitize_job_id(job_id: str | None) -> str:
@@ -102,29 +122,83 @@ def _sanitize_job_id(job_id: str | None) -> str:
     return sanitized
 
 
+async def _read_job(job_store, job_id: str) -> dict[str, Any] | None:
+    try:
+        return await job_store.get(job_id, strict=True)
+    except JobStoreError as exc:
+        raise api_error(
+            503, 'JOB_STORE_UNAVAILABLE', 'Unable to read job state. Retry with the same job ID.'
+        ) from exc
+
+
+_running_submissions: set[tuple[str, float]] = set()
+
+
+async def _run_submission(job_id: str, submission: dict[str, Any]) -> None:
+    key = (job_id, submission['created_at'])
+    if key in _running_submissions:
+        return
+    _running_submissions.add(key)
+    try:
+        await run_tts_job(
+            job_id,
+            submission['text'],
+            submission['gcs_object_path'],
+            submission['site_slug'],
+            submission['preserve_source_wording'],
+        )
+    finally:
+        _running_submissions.discard(key)
+
+
+def _existing_submission(
+    tasks: BackgroundTasks, job_id: str, existing: dict[str, Any], initial: dict[str, Any]
+) -> GenerateResponse:
+    fingerprint = existing.get('request_sha256')
+    if fingerprint is None:
+        # Older records may still hold their original durable request.
+        matches = (
+            existing.get('text') == initial['text']
+            and existing.get('gcs_object_path') == initial['gcs_object_path']
+            and existing.get('site_slug', 'site') == initial['site_slug']
+            and initial['voice_profile'] == 'default'
+            and initial['preserve_source_wording'] == bool(existing.get('preserve_source_wording'))
+            and initial['verification']['mode']
+            == ('verified' if existing.get('preserve_source_wording') else 'unverified')
+        )
+    else:
+        matches = fingerprint == initial['request_sha256']
+    if not matches:
+        logger.warning('Job ID "%s" conflicts with an existing request; use another job ID', job_id)
+        raise api_error(
+            409, 'JOB_ID_CONFLICT', 'Job ID already belongs to a different or unknown request'
+        )
+    if existing['status'] == 'queued' and existing.get('voice_reference_id'):
+        # A prior Redis SET may have succeeded while its reply or the HTTP
+        # response was lost. A queued replay can start the durable work.
+        tasks.add_task(_run_submission, job_id, existing)
+    return GenerateResponse(job_id=job_id, status=existing['status'])
+
+
 @router.post(
     '/generate',
     response_model=GenerateResponse,
     status_code=202,
     summary='Submit a TTS job',
     description=(
-        'Submit text for asynchronous speech synthesis. The request returns immediately '
-        'with a `job_id`. Poll `GET /tts/status/{job_id}` until `status` is `completed`, '
-        'then retrieve the audio URL from the `gcs_uri` field or download via '
-        '`GET /tts/download/{job_id}` (local storage only).\n\n'
-        'If you submit a request with a `job_id` that already exists, the existing '
-        "job's current status is returned — no duplicate synthesis is triggered.\n\n"
-        'Queued state is durable across service restarts: the request payload '
-        'is persisted to Redis at queue time, so a process crash leaves the job '
-        'recoverable. On startup, an orphan reaper resumes queued jobs and marks '
-        'mid-pipeline (processing/paused) jobs as failed.'
+        'Submit narration-ready text (up to 100,000 characters). Standalone defaults to '
+        'exact text and verified audio. Deployments with an n8n callback and existing '
+        'Ghost publish/backfill IDs keep the legacy rewrite default. Explicit request '
+        'values override these defaults. '
+        'Send the same job ID and request to replay a submission within the job store retention '
+        'window. A replay keeps the originally selected reference. A different request returns 409. '
+        'Poll status for verification and use its artifact download URL.'
     ),
     responses={
-        202: {'description': 'Job accepted and queued for synthesis'},
-        401: {'description': 'Missing Authorization header'},
-        403: {'description': 'Invalid API key'},
-        422: {'description': 'Validation error — text is empty, too long, or job_id is malformed'},
-        503: {'description': 'Voice sample not configured on the server'},
+        400: {'model': APIErrorResponse, 'description': 'Invalid voice profile name or reference'},
+        404: {'model': APIErrorResponse, 'description': 'Voice profile does not exist'},
+        409: {'model': APIErrorResponse, 'description': 'Job ID is bound to a different request'},
+        503: {'model': APIErrorResponse, 'description': 'Job store or default voice unavailable'},
     },
 )
 async def generate(
@@ -162,60 +236,88 @@ async def generate(
     ),
 ) -> GenerateResponse:
     """Submit a TTS job for background processing."""
-    # Validate voice sample exists
-    if not Path(VOICE_SAMPLE_PATH).exists():
-        raise HTTPException(
-            status_code=503,
-            detail='Voice sample not configured. Please contact the administrator.',
-        )
-
-    # Validate text is not empty
-    if not request.text.strip():
-        raise HTTPException(
-            status_code=422,
-            detail='Text must not be empty or whitespace-only',
-        )
-
-    # Validate text length
     if len(request.text) > MAX_TEXT_LENGTH:
-        raise HTTPException(
-            status_code=422,
-            detail=f'Text exceeds maximum length of {MAX_TEXT_LENGTH} characters',
-        )
+        raise api_error(400, 'TEXT_TOO_LONG', f'Text exceeds {MAX_TEXT_LENGTH} characters')
 
-    # Sanitize and validate job ID
     job_id = _sanitize_job_id(request.job_id)
-
-    # Atomically check for existing job and create initial record.
-    # `text`, `gcs_object_path`, and `site_slug` are persisted so the orphan
-    # reaper can resume queued jobs after a service restart. These fields
-    # are stripped from the /tts/jobs list response (see list_jobs) and
-    # ignored by StatusResponse (extra='ignore'), so they never reach
-    # API consumers.
-    job_store = get_job_store()
-    gcs_object_path = request.storage_path or (
-        f'{GCS_AUDIO_PREFIX}/{request.site_slug}/{job_id}.mp3'
+    site_slug = request.site_slug or 'site'
+    legacy_narration = bool(N8N_CALLBACK_URL) or job_id.startswith(
+        (f'{site_slug.lower()}-pid-', f'backfill-{site_slug.lower()}-pid-')
     )
+    preserve_source_wording = request.preserve_source_wording
+    if preserve_source_wording is None:
+        preserve_source_wording = not legacy_narration
+    mode = request.verification_mode or (
+        'unverified' if legacy_narration and not preserve_source_wording else 'verified'
+    )
+    gcs_object_path = request.storage_path or f'{GCS_AUDIO_PREFIX}/{site_slug}/{job_id}.mp3'
+    path_parts = Path(gcs_object_path).parts
+    if path_parts and path_parts[0].casefold() in RESERVED_OUTPUT_DIRS:
+        raise api_error(400, 'STORAGE_PATH_INVALID', 'Storage path is reserved')
+    input_sha256 = hashlib.sha256(request.text.encode('utf-8')).hexdigest()
+    fingerprint_payload = [
+        input_sha256,
+        gcs_object_path,
+        site_slug,
+        request.voice_profile,
+        preserve_source_wording,
+        mode,
+    ]
     initial_data = {
         'status': 'queued',
-        'gcs_uri': None,
-        'local_path': None,
         'created_at': time.time(),
-        # Durable inputs for the orphan reaper (resume after restart).
         'text': request.text,
         'gcs_object_path': gcs_object_path,
-        'site_slug': request.site_slug or 'site',
-        'preserve_source_wording': request.preserve_source_wording,
+        'site_slug': site_slug,
+        'preserve_source_wording': preserve_source_wording,
         'resume_count': 0,
+        'voice_profile': request.voice_profile,
+        'input_sha256': input_sha256,
+        'request_sha256': hashlib.sha256(json.dumps(fingerprint_payload).encode()).hexdigest(),
+        'narration_mode': 'source_preserved' if preserve_source_wording else 'rewrite',
+        'verification': {'mode': mode, 'status': 'pending'},
+        'progress': {'phase': 'queued'},
     }
+    job_store = get_job_store()
+    if existing := await _read_job(job_store, job_id):
+        return _existing_submission(background_tasks, job_id, existing, initial_data)
 
-    created = await job_store.create_if_not_exists(job_id, initial_data)
+    registry = get_voice_registry()
+    try:
+        voice = await run_in_threadpool(registry.identify, request.voice_profile, validate=True)
+    except FileNotFoundError as exc:
+        status = 503 if request.voice_profile == 'default' else 404
+        raise api_error(
+            status, 'VOICE_PROFILE_NOT_FOUND', 'Selected voice profile is unavailable'
+        ) from exc
+    except InvalidReferenceError as exc:
+        raise api_error(400, 'VOICE_REFERENCE_INVALID', str(exc)) from exc
+    except ValueError as exc:
+        raise api_error(400, 'VOICE_PROFILE_INVALID', str(exc)) from exc
+    except OSError as exc:
+        raise api_error(
+            503, 'VOICE_REFERENCE_UNAVAILABLE', 'Could not read the selected voice reference'
+        ) from exc
 
+    initial_data.update(
+        voice_reference_id=voice.reference_id, reference_transcript=voice.transcript
+    )
+    try:
+        created = await job_store.create_if_not_exists(job_id, initial_data)
+    except JobStoreError as exc:
+        raise api_error(
+            503,
+            'JOB_STORE_UNAVAILABLE',
+            'Unable to confirm submission. Retry with the same job ID.',
+        ) from exc
     if not created:
-        # Job already exists — return its current status (no race possible)
-        existing_job = await job_store.get(job_id)
-        existing_status = existing_job.get('status', 'unknown') if existing_job else 'unknown'
-        return GenerateResponse(job_id=job_id, status=existing_status)
+        if existing := await _read_job(job_store, job_id):
+            return _existing_submission(background_tasks, job_id, existing, initial_data)
+        raise api_error(
+            503,
+            'JOB_STORE_UNAVAILABLE',
+            'Unable to confirm submission. Retry with the same job ID.',
+        )
 
     # Record metrics for new job creation
     from app.api.routes.metrics import record_job_created
@@ -226,14 +328,7 @@ async def generate(
     # orphan reaper can resume the job after a restart with the same path.
 
     # Add job to background tasks
-    background_tasks.add_task(
-        run_tts_job,
-        job_id,
-        request.text,
-        gcs_object_path,
-        request.site_slug or 'site',
-        request.preserve_source_wording,
-    )
+    background_tasks.add_task(_run_submission, job_id, initial_data)
 
     logger.info(f'TTS job queued: {job_id}')
 
@@ -257,9 +352,7 @@ async def generate(
     ),
     responses={
         200: {'description': 'Job status and metadata'},
-        401: {'description': 'Missing Authorization header'},
-        403: {'description': 'Invalid API key'},
-        404: {'description': 'No job found with the given ID'},
+        404: {'model': APIErrorResponse, 'description': 'No job found with the given ID'},
     },
 )
 async def get_status(
@@ -267,13 +360,10 @@ async def get_status(
 ) -> StatusResponse:
     """Get the status of a TTS job."""
     job_store = get_job_store()
-    job_data = await job_store.get(job_id)
+    job_data = await _read_job(job_store, job_id)
 
     if not job_data:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Job '{job_id}' not found",
-        )
+        raise api_error(404, 'JOB_NOT_FOUND', 'Job not found')
 
     return StatusResponse(job_id=job_id, **job_data)
 
@@ -283,16 +373,17 @@ async def get_status(
     summary='Download generated audio',
     description=(
         'Download the synthesised MP3 directly from the server. '
-        'Only available when `status` is `completed` and `STORAGE_BACKEND=local`. '
-        'For GCS or S3 backends, use the URL in the `gcs_uri` field instead.'
+        'Available for completed jobs with a retained local copy, including cloud-backed jobs. '
+        'The response includes an ETag derived from the stored artifact SHA-256 when available.'
     ),
     responses={
         200: {'description': 'MP3 audio file', 'content': {'audio/mpeg': {}}},
-        401: {'description': 'Missing Authorization header'},
-        403: {'description': 'Invalid API key'},
-        404: {'description': 'No job found with the given ID'},
-        409: {'description': 'Job is not yet completed'},
-        410: {'description': 'Audio file has been deleted or is no longer available'},
+        404: {'model': APIErrorResponse, 'description': 'No job found with the given ID'},
+        409: {'model': APIErrorResponse, 'description': 'Job is not yet completed'},
+        410: {
+            'model': APIErrorResponse,
+            'description': 'Audio file is unavailable or fails integrity checks',
+        },
     },
 )
 async def download(
@@ -300,60 +391,81 @@ async def download(
 ) -> FileResponse:
     """Download the generated MP3 audio file."""
     job_store = get_job_store()
-    job = await job_store.get(job_id)
-
+    job = await _read_job(job_store, job_id)
     if not job:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Job '{job_id}' not found",
-        )
-
+        raise api_error(404, 'JOB_NOT_FOUND', 'Job not found')
     if job['status'] != 'completed':
-        raise HTTPException(
-            status_code=409,
-            detail=f"Job status is '{job['status']}', must be 'completed' to download",
+        raise api_error(
+            409, 'JOB_NOT_COMPLETED', 'Only completed jobs have a downloadable artifact'
         )
 
     local_path = job.get('local_path')
+    artifact = job.get('artifact')
     if not local_path:
-        raise HTTPException(
-            status_code=410,
-            detail='Audio file path not recorded',
-        )
-
+        raise api_error(410, 'ARTIFACT_UNAVAILABLE', 'Audio file path was not recorded')
     file_path = Path(local_path).resolve()
-    if not str(file_path).startswith(str(OUTPUT_DIR.resolve())):
-        raise HTTPException(
-            status_code=400,
-            detail='Invalid file path',
-        )
-    if not file_path.exists():
-        raise HTTPException(
-            status_code=410,
-            detail='Audio file no longer available',
-        )
+    if not file_path.is_relative_to(OUTPUT_DIR.resolve()):
+        raise api_error(410, 'ARTIFACT_UNAVAILABLE', 'Audio file is no longer available')
 
     try:
-        file_size = file_path.stat().st_size
-        if file_size == 0:
-            raise HTTPException(
-                status_code=500,
-                detail='Audio file is empty',
-            )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.error(f'Error accessing file {local_path}: {exc}')
-        raise HTTPException(
-            status_code=500,
-            detail='Error accessing audio file',
-        )
+        return await run_in_threadpool(_verified_download, file_path, job_id, artifact)
+    except OSError as exc:
+        raise api_error(410, 'ARTIFACT_UNAVAILABLE', 'Audio file is no longer available') from exc
+    except (ValueError, InvalidArtifactError) as exc:
+        raise api_error(410, 'ARTIFACT_INTEGRITY_FAILED', str(exc)) from exc
 
-    return FileResponse(
-        local_path,
-        media_type='audio/mpeg',
-        filename=f'{job_id}.mp3',
-    )
+
+class _ArtifactDownload(FileResponse):
+    def __init__(self, audio: BinaryIO, **kwargs):
+        self._audio = audio
+        # Older Starlette versions open self.path directly. The descriptor
+        # path still binds that open to the already verified inode.
+        super().__init__(f'/dev/fd/{audio.fileno()}', **kwargs)
+
+    @asynccontextmanager
+    async def _open_file(self):
+        yield anyio.wrap_file(self._audio)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # The server must consume the file before this response closes it.
+        extensions = dict(scope.get('extensions', {}))
+        extensions.pop('http.response.pathsend', None)
+        try:
+            await super().__call__({**scope, 'extensions': extensions}, receive, send)
+        finally:
+            self._audio.close()
+
+
+def _verified_download(
+    file_path: Path, job_id: str, artifact: dict[str, Any] | None
+) -> FileResponse:
+    def open_regular(path: str, flags: int) -> int:
+        return os.open(path, flags | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+
+    audio = open(file_path, 'rb', opener=open_regular)
+    try:
+        info = os.fstat(audio.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+            raise ValueError('Artifact integrity check failed')
+        if artifact:
+            checksum = hashlib.file_digest(audio, 'sha256').hexdigest()
+            if info.st_size != artifact['size_bytes'] or checksum != artifact['sha256']:
+                raise ValueError('Artifact integrity check failed')
+        else:
+            from app.domains.synthesis.quality import inspect_mp3
+
+            _, _, checksum = inspect_mp3(audio)
+        audio.seek(0)
+        return _ArtifactDownload(
+            audio,
+            stat_result=info,
+            media_type='audio/mpeg',
+            filename=f'{job_id}.mp3',
+            headers={'ETag': '"' + checksum + '"'},
+        )
+    except BaseException:
+        audio.close()
+        raise
 
 
 @router.post(
@@ -366,9 +478,7 @@ async def download(
     ),
     responses={
         200: {'description': 'Job paused successfully'},
-        401: {'description': 'Missing Authorization header'},
-        403: {'description': 'Invalid API key'},
-        404: {'description': 'No job found with the given ID'},
+        404: {'model': APIErrorResponse, 'description': 'No job found with the given ID'},
         409: {'description': 'Job is already completed or failed and cannot be paused'},
     },
 )
@@ -377,22 +487,17 @@ async def pause_job(
 ) -> StatusResponse:
     """Pause a TTS job."""
     job_store = get_job_store()
-    job = await job_store.get(job_id)
-
+    job = await _read_job(job_store, job_id)
     if not job:
-        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+        raise api_error(404, 'JOB_NOT_FOUND', 'Job not found')
+    status = job['status']
+    if status == 'paused':
+        return StatusResponse(job_id=job_id, **job)
+    if status not in ('queued', 'processing'):
+        raise api_error(409, 'JOB_STATE_CONFLICT', 'Only queued or processing jobs can be paused')
 
-    if job['status'] in ('completed', 'failed'):
-        raise HTTPException(
-            status_code=409,
-            detail=f"Cannot pause job in '{job['status']}' state",
-        )
-
-    await job_store.update(job_id, {'status': 'paused'})
-    logger.info(f'TTS job paused: {job_id}')
-
-    updated_job = await job_store.get(job_id)
-    return StatusResponse(job_id=job_id, **updated_job)
+    await _transition_job(job_store, job_id, job, {'status': 'paused', 'paused_from': status})
+    return StatusResponse(job_id=job_id, **{**job, 'status': 'paused'})
 
 
 @router.post(
@@ -402,9 +507,7 @@ async def pause_job(
     description='Resume a previously paused TTS job. The job must be in `paused` state.',
     responses={
         200: {'description': 'Job resumed successfully'},
-        401: {'description': 'Missing Authorization header'},
-        403: {'description': 'Invalid API key'},
-        404: {'description': 'No job found with the given ID'},
+        404: {'model': APIErrorResponse, 'description': 'No job found with the given ID'},
         409: {'description': 'Job is not in paused state'},
     },
 )
@@ -413,82 +516,146 @@ async def resume_job(
 ) -> StatusResponse:
     """Resume a TTS job."""
     job_store = get_job_store()
-    job = await job_store.get(job_id)
-
+    job = await _read_job(job_store, job_id)
     if not job:
-        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
-
+        raise api_error(404, 'JOB_NOT_FOUND', 'Job not found')
     if job['status'] != 'paused':
-        raise HTTPException(status_code=409, detail=f"Job is '{job['status']}', not 'paused'")
+        raise api_error(409, 'JOB_STATE_CONFLICT', 'Job must be paused to resume')
+    resumed_status = job.get('paused_from', 'processing')
+    await _transition_job(job_store, job_id, job, {'status': resumed_status})
+    return StatusResponse(job_id=job_id, **{**job, 'status': resumed_status})
 
-    await job_store.update(job_id, {'status': 'processing'})
-    logger.info(f'TTS job resumed: {job_id}')
 
-    updated_job = await job_store.get(job_id)
-    return StatusResponse(job_id=job_id, **updated_job)
+async def _transition_job(
+    job_store,
+    job_id: str,
+    job: dict[str, Any],
+    updates: dict[str, Any],
+    *,
+    expected_fields: dict[str, Any] | None = None,
+) -> None:
+    try:
+        changed = await job_store.update(
+            job_id,
+            updates,
+            expected_status=job['status'],
+            expected_created_at=job.get('created_at'),
+            expected_fields=expected_fields,
+        )
+    except JobStoreError as exc:
+        raise api_error(
+            503, 'JOB_STORE_UNAVAILABLE', 'Unable to confirm job state transition'
+        ) from exc
+    if not changed:
+        raise api_error(
+            409, 'JOB_STATE_CONFLICT', 'Job state changed. Poll status before retrying.'
+        )
 
 
 @router.delete(
     '/{job_id}',
-    summary='Delete a job',
+    summary='Cancel an active job or delete a finished job',
+    response_model=JobDeleteResponse,
+    response_model_exclude_none=True,
     description=(
-        'Abort a running job and permanently delete all associated files and records. '
-        'If the job is actively synthesising, it is cancelled immediately. '
-        'This operation cannot be undone.'
+        'Cancel queued, processing or paused work. The cancelled record is retained for polling '
+        'and keeps its job ID reserved. Synthesis already in progress stops at a safe boundary. '
+        'Deleting a completed or failed job removes its record and canonical local download.'
     ),
     responses={
-        200: {'description': 'Job and all associated files deleted'},
-        401: {'description': 'Missing Authorization header'},
-        403: {'description': 'Invalid API key'},
-        404: {'description': 'No job found with the given ID'},
+        200: {'description': 'Job cancelled or deleted'},
+        404: {'model': APIErrorResponse, 'description': 'No job found with the given ID'},
+        409: {'model': APIErrorResponse, 'description': 'Job changed state during the operation'},
     },
 )
 async def delete_job(
     job_id: str = FastApiPath(..., pattern=r'^[a-zA-Z0-9_-]+$', max_length=200),
+    cancel_only: bool = Query(False, description='Refuse to delete a finished job.'),
 ) -> dict[str, Any]:
-    """Delete a TTS job and cleanup resources."""
     job_store = get_job_store()
-    job = await job_store.get(job_id)
-
+    job = await _read_job(job_store, job_id)
     if not job:
-        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+        raise api_error(404, 'JOB_NOT_FOUND', 'Job not found')
 
-    # 1. Update status to 'deleted' to signal the background worker to stop
-    await job_store.update(job_id, {'status': 'deleted'})
+    status = job['status']
+    if status == 'cancelled':
+        try:
+            await run_in_threadpool(
+                remove_local_download, OUTPUT_DIR, job_id, job.get('local_path')
+            )
+        except (OSError, ValueError) as exc:
+            raise api_error(
+                503, 'ARTIFACT_DELETE_FAILED', 'Unable to remove the local download'
+            ) from exc
+        return {'job_id': job_id, 'status': 'cancelled'}
+    if status not in TERMINAL_STATES:
+        updates = {
+            'status': 'cancelled',
+            'completed_at': time.time(),
+            'text': None,
+            'reference_transcript': None,
+        }
+        if job.get('verification'):
+            updates['verification'] = {**job['verification'], 'status': 'skipped'}
+        await _transition_job(job_store, job_id, job, updates)
+        if status == 'processing' or job.get('paused_from') == 'processing':
+            from app.core.tts_engine import get_tts_engine
 
-    # 2. Instantly kill any active synthesis processes.
-    # Only signal for jobs that are still running — completed/failed jobs have
-    # already cleaned up their cancel signal via the synthesize_to_file finally
-    # block, so calling cancel_job on them would leave a stale signal that
-    # cancels any future run reusing the same job_id.
-    from app.core.tts_engine import get_tts_engine
+            get_tts_engine().cancel_job(job_id)
+        return {'job_id': job_id, 'status': 'cancelled'}
 
-    if job.get('status') in ('pending', 'processing'):
-        get_tts_engine().cancel_job(job_id)
+    if cancel_only:
+        raise api_error(409, 'JOB_STATE_CONFLICT', 'Job already finished')
+    cleanup_token = uuid.uuid4().hex
+    claim = {
+        'status': 'deleted',
+        'created_at': job.get('created_at'),
+        'cleanup_token': cleanup_token,
+    }
+    await _transition_job(
+        job_store,
+        job_id,
+        job,
+        {'status': 'deleted', 'cleanup_token': cleanup_token},
+        expected_fields={'cleanup_token': None},
+    )
+    # An HTTP disconnect must not release the claim while filesystem
+    # cleanup is still in progress.
+    await asyncio.shield(_finish_terminal_delete(job_store, job_id, job.get('local_path'), claim))
+    return {'job_id': job_id, 'status': 'deleted', 'message': f"Job '{job_id}' deleted"}
 
-    logger.info(f'TTS job signal for deletion: {job_id}')
 
-    # 3. Cleanup local files if they exist
-    job_dir = OUTPUT_DIR / job_id
-    final_mp3 = OUTPUT_DIR / f'{job_id}.mp3'
-    raw_wav = OUTPUT_DIR / f'{job_id}_raw.wav'
-
+async def _finish_terminal_delete(
+    job_store, job_id: str, local_path: str | None, claim: dict[str, Any]
+) -> None:
+    removed = False
     try:
-        if job_dir.exists():
-            import shutil
+        try:
+            await run_in_threadpool(_remove_local_download, job_id, local_path)
+        except (OSError, ValueError) as exc:
+            raise api_error(
+                503, 'ARTIFACT_DELETE_FAILED', 'Unable to remove the local download'
+            ) from exc
+        try:
+            removed = await job_store.delete(job_id, expected_fields=claim)
+        except JobStoreError as exc:
+            raise api_error(503, 'JOB_STORE_UNAVAILABLE', 'Unable to confirm job deletion') from exc
+        if not removed:
+            raise api_error(
+                409, 'JOB_STATE_CONFLICT', 'Job state changed. Poll status before retrying.'
+            )
+    finally:
+        if not removed:
+            try:
+                await job_store.update(job_id, {'cleanup_token': None}, expected_fields=claim)
+            except JobStoreError:
+                logger.error(
+                    'Unable to release cleanup claim for job "%s". Inspect job state.', job_id
+                )
 
-            shutil.rmtree(job_dir, ignore_errors=True)
-        if final_mp3.exists():
-            final_mp3.unlink(missing_ok=True)
-        if raw_wav.exists():
-            raw_wav.unlink(missing_ok=True)
-    except Exception as exc:
-        logger.warning(f'File cleanup during deletion failed for {job_id}: {exc}')
 
-    # 3. Remove from job store
-    await job_store.delete(job_id)
-
-    return {'message': f"Job '{job_id}' and associated resources deleted"}
+def _remove_local_download(job_id: str, local_path: str | None) -> None:
+    remove_local_download(OUTPUT_DIR, job_id, local_path, allow_legacy=True)
 
 
 # Default page size for /tts/jobs when the caller doesn't pass `?limit=`.
@@ -523,6 +690,11 @@ _DURABLE_INPUT_FIELDS: tuple[str, ...] = (
     'gcs_object_path',
     'site_slug',
     'preserve_source_wording',
+    'reference_transcript',
+    'request_sha256',
+    'paused_from',
+    'local_path',
+    'cleanup_token',
 )
 
 
@@ -654,8 +826,6 @@ def _filter_sort_paginate_jobs(
     ),
     responses={
         200: {'description': 'Jobs matching the filter, paginated and sorted'},
-        401: {'description': 'Missing Authorization header'},
-        403: {'description': 'Invalid API key'},
         422: {'description': 'Invalid query parameter (e.g. unknown sort field)'},
     },
 )
