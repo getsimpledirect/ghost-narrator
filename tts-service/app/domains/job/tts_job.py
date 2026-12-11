@@ -172,8 +172,10 @@ async def run_tts_job(
         max_paused_iterations = 1800  # 30 minutes max pause
         while True:
             if checkpoints:
+                job = await asyncio.wait_for(job_store.get(job_id), checkpoints.remaining())
                 checkpoints.remaining()
-            job = await job_store.get(job_id)
+            else:
+                job = await job_store.get(job_id)
             if checkpoints and (not job or job.get('status') not in ('processing', 'paused')):
                 raise WorkerStateUnknown(
                     'Worker state is unknown. Redis job state could not be verified.'
@@ -402,7 +404,10 @@ async def run_tts_job(
             # Cancelling this task can leave an executor thread working. Private
             # retries hold until that worker has been reconciled.
             try:
-                async with asyncio.timeout(MAX_JOB_DURATION_SECONDS):
+                processing_budget = (
+                    checkpoints.remaining() if checkpoints else MAX_JOB_DURATION_SECONDS
+                )
+                async with asyncio.timeout(processing_budget):
                     # ─── PHASE 1: NARRATION ──────────────────────────────────────────
                     # LLM rewrites article text into a spoken-form narration script.
                     # No audio is generated in this phase — narration and synthesis are

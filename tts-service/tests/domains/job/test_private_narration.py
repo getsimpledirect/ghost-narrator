@@ -46,6 +46,8 @@ async def fixture(tmp_path, monkeypatch):
     if not shutil.which('ffmpeg'):
         pytest.skip('ffmpeg required for real audio fixtures')
     sample = tmp_path / 'reference.wav'
+    output_dir = tmp_path / 'output'
+    output_dir.mkdir()
     await asyncio.to_thread(
         subprocess.run,
         [
@@ -84,9 +86,10 @@ async def fixture(tmp_path, monkeypatch):
     monkeypatch.setattr(tts_job, 'notify_job_completed', forbid)
     monkeypatch.setattr(tts_job, 'notify_job_failed', forbid)
     monkeypatch.setattr(tts_job, 'get_narration_strategy', forbid)
-    monkeypatch.setattr(runner, 'OUTPUT_DIR', tmp_path)
+    monkeypatch.setattr(runner, 'OUTPUT_DIR', output_dir)
     monkeypatch.setattr(runner, 'STORAGE_BACKEND', 'local')
-    monkeypatch.setattr(tts_api, 'OUTPUT_DIR', tmp_path)
+    monkeypatch.setattr(tts_api, 'OUTPUT_DIR', output_dir)
+    monkeypatch.setattr('app.domains.job.store.OUTPUT_DIR', output_dir)
     monkeypatch.setattr(tts_api, 'VOICE_SAMPLE_PATH', str(sample))
     monkeypatch.setattr(tts_api, 'PRIVATE_NARRATION_RESUME_ENABLED', True)
     monkeypatch.setattr(tts_api, 'STORAGE_BACKEND', 'local')
@@ -170,10 +173,11 @@ async def fixture(tmp_path, monkeypatch):
                 calls=calls,
                 behavior=behavior,
                 sample=sample,
+                output_dir=output_dir,
                 engine=engine,
                 redis_sockets=redis_sockets,
                 run_dir=checkpoints.CheckpointRun(
-                    tmp_path, JOB, ARTICLE, SCRIPT, 'founder-reality'
+                    output_dir, JOB, ARTICLE, SCRIPT, 'founder-reality'
                 ).directory,
                 texts=[clean_text_for_tts(segment) for segment in SEGMENTS],
             )
@@ -185,7 +189,9 @@ async def fixture(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_restart_reuses_two_verified_clips_and_generates_only_one(fixture):
+async def test_restart_reuses_two_verified_clips_and_generates_only_one(fixture, monkeypatch):
+    from app import main
+
     async def interrupt():
         raise WorkerInterrupted
 
@@ -197,6 +203,13 @@ async def test_restart_reuses_two_verified_clips_and_generates_only_one(fixture)
     assert orphaned.status == 'blocked'
     assert 'Worker state is unknown' in orphaned.error
     assert orphaned.safe_to_resume is False
+    output_dir = fixture.output_dir
+    monkeypatch.setattr(main, 'OUTPUT_DIR', output_dir)
+    orphan_mp3 = output_dir / 'legacy-orphan.mp3'
+    orphan_mp3.touch()
+    main._clean_output_directory()
+    assert (fixture.run_dir / 'clip-0000.wav').is_file()
+    assert not orphan_mp3.exists()
     assert await reap_orphaned_jobs(fixture.store) == {'held_private': 1}
     interrupted = await fixture.store.get(JOB)
     assert interrupted['status'] == 'blocked'
@@ -299,6 +312,29 @@ async def test_status_poll_cannot_drop_queued_retry(fixture, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_prior_blocked_redis_record_cannot_authorize_newer_unknown_attempt(fixture):
+    fixture.behavior['fail_transcript'] = fixture.texts[1]
+    await fixture.run()
+    assert (await fixture.store.get(JOB))['safe_to_resume'] is True
+
+    checkpoint = checkpoints.CheckpointRun(
+        fixture.output_dir, JOB, ARTICLE, SCRIPT, 'founder-reality'
+    )
+    with checkpoint.claim(retry_after=1):
+        assert checkpoint.attempt == 2
+    status = await tts_api.get_status(JOB)
+    assert status.status == 'blocked'
+    assert status.safe_to_resume is False
+    assert 'Worker state is unknown' in status.error
+
+    tasks = BackgroundTasks()
+    with pytest.raises(HTTPException) as rejected:
+        await tts_api.resume_job(tasks, JOB)
+    assert rejected.value.status_code == 409
+    assert not tasks.tasks
+
+
+@pytest.mark.asyncio
 async def test_stale_resume_cannot_reopen_completed_attempt(fixture, monkeypatch):
     fixture.behavior['fail_transcript'] = fixture.texts[1]
     await fixture.run()
@@ -359,6 +395,39 @@ async def test_invalid_clip_is_not_reused(fixture, invalid):
     assert status['reused_clips'] == 1
     assert status['generated_clips'] == 2
     assert fixture.calls == [fixture.texts[0], fixture.texts[2]]
+
+
+@pytest.mark.asyncio
+async def test_slow_status_read_cannot_dispatch_clip_after_deadline(fixture, monkeypatch):
+    monotonic = 0.0
+    starting_synthesis = False
+    read_job = fixture.store.get
+    restore_clip = checkpoints.CheckpointRun.restore_clip
+
+    def observe_clip(*args, **kwargs):
+        nonlocal starting_synthesis
+        starting_synthesis = True
+        return restore_clip(*args, **kwargs)
+
+    async def slow_status(job_id):
+        nonlocal monotonic
+        result = await read_job(job_id)
+        if starting_synthesis:
+            monotonic = 2.0
+        return result
+
+    monkeypatch.setattr(
+        checkpoints, 'time', SimpleNamespace(time=checkpoints.time.time, monotonic=lambda: monotonic)
+    )
+    monkeypatch.setattr(tts_job, 'MAX_JOB_DURATION_SECONDS', 1)
+    monkeypatch.setattr(checkpoints.CheckpointRun, 'restore_clip', observe_clip)
+    monkeypatch.setattr(fixture.store, 'get', slow_status)
+
+    await fixture.run()
+
+    assert starting_synthesis
+    assert fixture.calls == []
+    assert (await read_job(JOB))['status'] == 'stopped'
 
 
 @pytest.mark.asyncio
@@ -587,7 +656,7 @@ async def test_queued_job_holds_after_worker_loses_redis(fixture, monkeypatch, p
 @pytest.mark.asyncio
 async def test_expired_local_attempt_overrides_queued_redis_with_worker_lock_held(fixture):
     attempt = checkpoints.CheckpointRun(
-        fixture.sample.parent, JOB, ARTICLE, SCRIPT, 'founder-reality'
+        fixture.output_dir, JOB, ARTICLE, SCRIPT, 'founder-reality'
     )
     with attempt.claim(None):
         attempt.start_processing(0)
@@ -691,7 +760,7 @@ async def test_legacy_submission_cannot_reclaim_private_job_id_during_redis_outa
     durable = redis.set.await_args.args[1]
     assert len(private_tasks.tasks) == 1
     assert not checkpoints.CheckpointRun(
-        fixture.sample.parent, job_id, ARTICLE, SCRIPT, 'founder-reality'
+        fixture.output_dir, job_id, ARTICLE, SCRIPT, 'founder-reality'
     ).attempt_file.exists()
 
     legacy_tasks = BackgroundTasks()

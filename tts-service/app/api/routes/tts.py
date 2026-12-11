@@ -58,6 +58,7 @@ from app.config import (
     VOICE_SAMPLE_PATH,
 )
 from app.domains.job.checkpoints import (
+    PRIVATE_NARRATION_DIR,
     CheckpointConflict,
     CheckpointRun,
     NarrationStopped,
@@ -334,7 +335,14 @@ def _private_job_status(checkpoints: CheckpointRun, job: dict) -> dict:
             if status['safe_to_resume'] and checkpoints.worker_is_active():
                 status['safe_to_resume'] = False
             return status
-        if job['status'] in ('admitting', 'completed'):
+        if receipt and receipt.get('reaped') is True:
+            return {
+                **job,
+                **_WORKER_STATE_UNKNOWN,
+                'error': 'Worker interrupted. Resume explicitly to retry the reconciled attempt.',
+                '_worker_state_unknown': False,
+            }
+        if job['status'] in ('admitting', 'blocked', 'stopped', 'completed'):
             return {**job, **_WORKER_STATE_UNKNOWN}
         if job['status'] in ('queued', 'processing', 'paused'):
             deadline = receipt.get('deadline_at') if receipt else None
@@ -375,7 +383,7 @@ def _private_preview_file(job_id: str, job: dict) -> Path:
         raise FileNotFoundError('Private preview is missing')
     if (
         preview.resolve()
-        != OUTPUT_DIR.resolve() / '.private-narration' / checkpoints.directory.name / 'preview.mp3'
+        != OUTPUT_DIR.resolve() / PRIVATE_NARRATION_DIR / checkpoints.directory.name / 'preview.mp3'
     ):
         raise ValueError('Private preview path does not match its job')
     if sha256_file(preview) != job.get('artifact_sha256'):
@@ -586,7 +594,7 @@ async def resume_job(
             OUTPUT_DIR, job_id, job['article_sha256'], job['text'], job['site_slug']
         )
         try:
-            previous = checkpoints.reconcile(job['_private_attempt'])
+            previous = checkpoints.reconcile(job['_private_attempt'], require_authority=True)
         except (CheckpointConflict, NarrationStopped, OSError) as exc:
             raise HTTPException(409, str(exc)) from exc
         background_tasks.add_task(

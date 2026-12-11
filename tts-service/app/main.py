@@ -44,6 +44,7 @@ from app.cache.redis_cache import get_cache
 from app.config import GCS_BUCKET_NAME, MAX_WORKERS, REDIS_URL, OUTPUT_DIR, validate_config
 from app.core.logging import setup_logging
 from app.core.tts_engine import get_engine_ready_event, initialize_tts_engine
+from app.domains.job.checkpoints import PRIVATE_NARRATION_DIR
 from app.domains.job.store import get_job_store, initialize_job_store
 from app.domains.job.notification import close_http_client, initialize_http_client
 from app.domains.storage import cleanup_gcs_client, initialize_gcs_client
@@ -138,6 +139,26 @@ async def _background_model_loader():
         logger.error(f'Failed to initialize TTS engine (background): {exc}')
 
 
+def _clean_output_directory() -> None:
+    try:
+        if OUTPUT_DIR.exists():
+            for item in OUTPUT_DIR.iterdir():
+                if item.name == PRIVATE_NARRATION_DIR:
+                    continue
+                try:
+                    if item.is_dir():
+                        shutil.rmtree(item)
+                    else:
+                        item.unlink()
+                except Exception as e:
+                    logger.warning(f'Failed to cleanup orphaned file {item}: {e}')
+        else:
+            OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        logger.info('Cleaned up orphaned files in output directory')
+    except Exception as exc:
+        logger.warning(f'Output directory cleanup failed: {exc}')
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Application lifespan manager for startup and shutdown."""
@@ -154,22 +175,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Store the task reference to prevent GC and to allow cancellation on shutdown.
     _model_loader_task = asyncio.create_task(_background_model_loader())
 
-    # Cleanup orphaned files from previous crashed runs
-    try:
-        if OUTPUT_DIR.exists():
-            for item in OUTPUT_DIR.iterdir():
-                try:
-                    if item.is_dir():
-                        shutil.rmtree(item)
-                    else:
-                        item.unlink()
-                except Exception as e:
-                    logger.warning(f'Failed to cleanup orphaned file {item}: {e}')
-        else:
-            OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-        logger.info('Cleaned up orphaned files in output directory')
-    except Exception as exc:
-        logger.warning(f'Output directory cleanup failed: {exc}')
+    _clean_output_directory()
 
     try:
         await initialize_job_store(REDIS_URL)

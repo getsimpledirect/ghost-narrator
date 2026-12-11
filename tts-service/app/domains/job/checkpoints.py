@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 MAX_PRIVATE_ATTEMPTS = 3
+PRIVATE_NARRATION_DIR = '.private-narration'
 VERIFICATION = 'strict-transcript-and-decode-v1'
 
 # Status observes claims in this process without competing for the file lock.
@@ -126,7 +127,7 @@ def decode_audio(path: Path, audio_format: str, timeout: float) -> float:
 
 class CheckpointRun:
     def __init__(self, output: Path, job_id: str, article_sha256: str, text: str, site: str):
-        self.directory = output / '.private-narration' / sha256_text(job_id)
+        self.directory = output / PRIVATE_NARRATION_DIR / sha256_text(job_id)
         self.request = {'article': article_sha256, 'script': sha256_text(text), 'site': site}
         self.attempt_file = self.directory / 'attempt.json'
         self.attempt = 0
@@ -199,7 +200,7 @@ class CheckpointRun:
             if _worker_locks.get(self.directory) is not lock:
                 lock.close()
 
-    def _check_retry(self, expected_attempt: int) -> int:
+    def _check_retry(self, expected_attempt: int, *, require_authority: bool = False) -> int:
         receipt = self.read_attempt()
         previous = receipt['attempt'] if receipt else 0
         if previous != expected_attempt:
@@ -214,11 +215,21 @@ class CheckpointRun:
                 raise CheckpointConflict('Previous attempt does not allow a retry')
         if previous >= MAX_PRIVATE_ATTEMPTS:
             raise NarrationStopped('Narration attempt limit reached')
+        if require_authority and (
+            receipt is None or ('outcome' not in receipt and receipt.get('reaped') is not True)
+        ):
+            raise CheckpointConflict('Worker state is unknown. Reconcile before retrying.')
         return previous
 
-    def reconcile(self, expected_attempt: int) -> int:
+    def reconcile(self, expected_attempt: int, *, require_authority: bool = False) -> int:
         with self.worker_lock(create=False):
-            return self._check_retry(expected_attempt)
+            return self._check_retry(expected_attempt, require_authority=require_authority)
+
+    def mark_reaped(self) -> None:
+        with self.worker_lock(create=False):
+            receipt = self.read_attempt()
+            if receipt and 'outcome' not in receipt and receipt['attempt'] < MAX_PRIVATE_ATTEMPTS:
+                _write_json(self.attempt_file, {**receipt, 'reaped': True})
 
     @contextmanager
     def claim(self, retry_after: int | None):

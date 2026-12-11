@@ -38,7 +38,8 @@ from typing import Any, Optional
 
 import redis.asyncio as redis
 
-from app.config import REDIS_JOB_TTL, REDIS_URL
+from app.config import OUTPUT_DIR, REDIS_JOB_TTL, REDIS_URL
+from app.domains.job.checkpoints import CheckpointConflict, CheckpointRun
 from app.domains.job.state import MAX_RESUME_ATTEMPTS, TERMINAL_STATES
 
 logger = logging.getLogger(__name__)
@@ -602,6 +603,17 @@ async def reap_orphaned_jobs(job_store: JobStore) -> dict[str, int]:
 
         if job_data.get('article_sha256'):
             if status not in ('blocked', 'stopped'):
+                if job_data.get('text') and job_data.get('site_slug'):
+                    checkpoint = CheckpointRun(
+                        OUTPUT_DIR, job_id, job_data['article_sha256'],
+                        job_data['text'], job_data['site_slug'],
+                    )
+                    try:
+                        await asyncio.to_thread(checkpoint.mark_reaped)
+                    except (CheckpointConflict, OSError):
+                        logger.warning(
+                            'Private job "%s" still needs attempt reconciliation.', job_id
+                        )
                 await job_store.update(
                     job_id,
                     {
