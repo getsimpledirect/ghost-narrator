@@ -169,57 +169,6 @@ The caller must supply narration-ready plain text. The flag bypasses summarizati
 }
 ```
 
-### Resumable private jobs
-
-Checkpointing is off by default. On an approved single private worker, it requires
-`PRIVATE_NARRATION_RESUME_ENABLED=true`, durable Redis, a persistent local output
-volume, and the existing API authentication. This worker holds new submissions
-when Redis admission is unavailable, including submissions without checkpoints,
-so both modes share one job ID authority. Submit one exact script to
-`POST /tts/generate` with an explicit `job_id`, `article_sha256`, and
-`preserve_source_wording: true`. Use the default voice and omit `storage_path`.
-The article digest binds the job to the caller's selected revision. The caller
-checks article approval and current source freshness.
-
-Use `GET /tts/status/{job_id}` for progress. The worker saves each terminal
-outcome in the attempt receipt before updating Redis. An exact status read can
-recover that outcome after Redis returns. If the worker state cannot be verified,
-the status shows a blocked job with `safe_to_resume: false`. A Redis admission
-without a confirmed worker claim reports unknown. A claimed job abandoned before
-its processing state reached Redis also holds. The attempt receipt stores the
-application deadline so stale queue status cannot conceal an expired attempt.
-An application timeout after the first accepted clip can return this status.
-
-```json
-{
-  "job_id": "fixture-article",
-  "status": "stopped",
-  "verified_clips": 1,
-  "error": "Application runtime limit reached; reconcile after worker restart",
-  "safe_to_resume": false
-}
-```
-
-The verified count records accepted clips before the stop. Retry with the existing
-`POST /tts/resume/{job_id}` only after reconciling the previous attempt. A timed-out
-executor can still be running, so the active worker retains its lock until process
-exit. An explicit resume after restart checks the observed attempt and its
-eligibility under the lock before reusing any clip. A completed attempt cannot
-be reopened. The worker allows three attempts per job, including the
-initial attempt. It checks the application deadline before starting each segment.
-An independent worker shutdown deadline is required for real runs.
-
-The runner stores verified WAVs and their receipts under the private output volume.
-Recovery checks article, script, profile, language, segment and audio digests before reuse.
-Older clips without a recorded synthesis language are kept for review and generated again.
-On `completed`, authenticated `GET /tts/download/{job_id}` serves the local MP3.
-The status includes its checksum and the reused and generated clip counts. The
-worker verifies a full decode and checks duration against the assembly before
-completion. A missing or changed MP3 is held on read. This mode skips cloud
-storage and callbacks. Preserve checkpoint files for reconciliation and remove
-them only through the existing stopped-worker cleanup. Roll back by disabling
-the flag and keeping the checkpoints and job receipts together.
-
 ### Bounded cloud trial
 
 For a paid preview, keep the blast radius smaller than the article:
