@@ -37,12 +37,13 @@ import soundfile as sf
 
 from app import config, main
 from app.api import dependencies
-from app.api.routes import tts
+from app.api.routes import tts, voices
 from app.core import tts_engine
 from app.domains import enhancement
 from app.domains.job import store, tts_job
 from app.domains.storage.local import LocalStorageBackend
 from app.domains.synthesis import quality_check, scorer, service
+from app.domains.voices.provenance import read_reference_provenance
 from app.domains.voices.registry import get_voice_registry
 
 SCRIPT = '## Qwen3-TTS\n\nDr. Ada Ng earned US$1,024.50 on 2031-04-07. H2O powers the S3 API.'
@@ -744,3 +745,238 @@ async def test_legacy_flat_download_and_terminal_delete(narrator):
     assert deleted.json()['status'] == 'deleted'
     assert not legacy_path.exists()
     assert await narrator.store.get('legacy-flat') is None
+
+
+@pytest.mark.parametrize('source_format', ['wav', 'mp3', 'm4a'])
+async def test_authorized_reference_upload_normalizes_and_preserves_private_provenance(
+    narrator, tmp_path, source_format
+):
+    hz = 179
+    source_path = tmp_path / 'synthetic.wav'
+    # Retain a low-amplitude region after lossy encoding so the existing
+    # reference-noise gate can measure it.
+    t = np.arange(16000 * 6) / 16000
+    amplitude = np.where(t < 1.2, 0.0008, 0.12)
+    sf.write(source_path, amplitude * np.sin(2 * np.pi * hz * t), 16000)
+    recording = source_path
+    if source_format != 'wav':
+        recording = tmp_path / f'synthetic.{source_format}'
+        subprocess.run(
+            [
+                'ffmpeg',
+                '-nostdin',
+                '-v',
+                'error',
+                '-i',
+                str(source_path),
+                '-b:a',
+                '128k',
+                str(recording),
+            ],
+            check=True,
+            timeout=15,
+        )
+    upload_bytes = recording.read_bytes()
+    transcript = 'This is a private synthetic reference transcript.'
+    client = narrator.http
+
+    async def register(text):
+        return await client.post(
+            '/voices/upload',
+            params={'name': 'synthetic-reference'},
+            data={'consent': 'true', 'transcript': text},
+            files={'file': (f'synthetic.{source_format}', upload_bytes)},
+        )
+
+    first = await register(transcript)
+    assert first.status_code == 201, first.text
+    reference_id = first.json()['voice_reference_id']
+    assert transcript not in first.text
+    registry = get_voice_registry()
+    profile = registry.identify('synthetic-reference', validate=True)
+    assert profile.reference_id == reference_id
+    assert profile.transcript == transcript
+    info = sf.info(profile.path)
+    assert (info.format, info.subtype, info.samplerate, info.channels) == (
+        'WAV',
+        'PCM_16',
+        24000,
+        1,
+    )
+    assert (profile.path.stat().st_mode & 0o777) == 0o600
+    assert [entry.name for entry in profile.path.parent.iterdir()] == [profile.path.name]
+    with profile.path.open('rb') as audio:
+        provenance = read_reference_provenance(audio)
+    assert provenance.source_sha256 == hashlib.sha256(upload_bytes).hexdigest()
+    assert provenance.source_format == source_format and provenance.consent_attested
+
+    repeated = await register(transcript)
+    assert repeated.json()['voice_reference_id'] == reference_id
+    first_job = await submit(client, 'profile-v1', voice_profile='synthetic-reference')
+    assert first_job.status_code == 202
+    assert (await status(client, 'profile-v1'))['status'] == 'completed'
+    assert narrator.model.prompts[-1] == (hz, transcript, False)
+
+    revised = transcript + ' Revised.'
+    replacement = await register(revised)
+    assert replacement.status_code == 201
+    assert replacement.json()['voice_reference_id'] != reference_id
+    await submit(client, 'profile-v2', voice_profile='synthetic-reference')
+    assert (await status(client, 'profile-v2'))['status'] == 'completed'
+    assert narrator.model.prompts == [(hz, transcript, False), (hz, revised, False)]
+    assert transcript not in (await client.get('/voices')).text
+    assert transcript not in (await client.get('/tts/status/profile-v1')).text
+    assert (await client.delete('/voices/synthetic-reference')).status_code == 200
+    assert not profile.path.exists()
+
+
+@pytest.mark.parametrize(
+    ('file_name', 'data'),
+    [
+        ('synthetic.mp3', {}),
+        ('synthetic.m4a', {}),
+        ('synthetic.wav', {'transcript': 'Private reference transcript.'}),
+        ('synthetic.wav', {'consent': 'false'}),
+    ],
+)
+async def test_extended_upload_or_explicit_denial_requires_consent(narrator, file_name, data):
+    response = await narrator.http.post(
+        '/voices/upload?name=unauthorized-fixture',
+        data=data,
+        files={'file': (file_name, wav_bytes(143))},
+    )
+    assert response.status_code == 422
+    assert response.json()['detail']['code'] == 'VOICE_CONSENT_REQUIRED'
+    assert 'unauthorized-fixture' not in get_voice_registry().list_profiles()
+
+
+async def test_chunked_voice_upload_is_bounded_and_auth_precedes_parsing(narrator, monkeypatch):
+    monkeypatch.setattr(voices, '_MAX_MULTIPART_BYTES', 1024)
+
+    async def chunks():
+        yield b'--sample\r\nContent-Disposition: form-data; name="file"; filename="fake.wav"\r\n\r\n'
+        yield b'x' * 900
+        yield b'x' * 200
+        pytest.fail('The request stream was consumed after crossing the bound')
+
+    response = await narrator.http.post(
+        '/voices/upload?name=oversized',
+        headers={'Content-Type': 'multipart/form-data; boundary=sample'},
+        content=chunks(),
+    )
+    assert response.status_code == 413
+    assert response.json()['detail']['code'] == 'VOICE_UPLOAD_TOO_LARGE'
+
+    async def unauthorized_chunks():
+        pytest.fail('An unauthenticated request reached multipart parsing')
+        yield b''
+
+    response = await narrator.http.post(
+        '/voices/upload?name=oversized',
+        headers={
+            'Content-Type': 'multipart/form-data; boundary=sample',
+            'Authorization': 'Bearer invalid-key',
+        },
+        content=unauthorized_chunks(),
+    )
+    assert response.status_code == 403
+    assert 'oversized' not in get_voice_registry().list_profiles()
+
+
+async def test_reject_wrong_container_and_document_public_upload_fields(narrator):
+    client = narrator.http
+    response = await client.post(
+        '/voices/upload?name=wrong-container',
+        data={'consent': 'true'},
+        files={'file': ('wrong.m4a', wav_bytes(143))},
+    )
+    assert response.status_code == 422
+    assert response.json()['detail']['code'] == 'VOICE_REFERENCE_INVALID'
+    upload_schema = (await client.get('/openapi.json')).json()['paths']['/voices/upload']['post']
+    properties = upload_schema['requestBody']['content']['multipart/form-data']['schema'][
+        'properties'
+    ]
+    assert set(properties) == {'file', 'consent', 'transcript'}
+    assert properties['file']['format'] == 'binary'
+
+
+async def test_legacy_reference_stays_readable_and_rejected_replacement_leaves_it_intact(narrator):
+    registry = get_voice_registry()
+    destination = registry.profile_path('legacy-raw')
+    raw = wav_bytes(143)
+    destination.write_bytes(raw)
+    before = registry.identify('legacy-raw', validate=True)
+    assert before.transcript == ''
+    assert before.reference_id == hashlib.sha256(hashlib.sha256(raw).digest()).hexdigest()
+
+    silent = io.BytesIO()
+    sf.write(silent, np.zeros(16000 * 6), 16000, format='WAV')
+    response = await narrator.http.post(
+        '/voices/upload?name=legacy-raw',
+        files={'file': ('replacement.wav', silent.getvalue())},
+    )
+    assert response.status_code == 422
+    assert response.json()['detail']['code'] == 'VOICE_REFERENCE_INVALID'
+    assert registry.identify('legacy-raw', validate=True) == before
+    assert destination.read_bytes() == raw
+    assert list(destination.parent.iterdir()) == [destination]
+
+
+async def test_same_byte_legacy_wav_reupload_keeps_pinned_identity(narrator):
+    registry = get_voice_registry()
+    path = registry.profile_path('existing-wav')
+    original = wav_bytes(143)
+    path.write_bytes(original)
+    before = registry.identify('existing-wav', validate=True)
+    inode = path.stat().st_ino
+
+    response = await narrator.http.post(
+        '/voices/upload?name=existing-wav',
+        files={'file': ('same-reference.wav', original, 'audio/wav')},
+    )
+
+    assert response.status_code == 201, response.text
+    assert response.json()['voice_reference_id'] == before.reference_id
+    assert path.stat().st_ino == inode
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize(('seconds', 'status_code'), [(120, 201), (120.01, 422)])
+async def test_m4a_duration_cap_distinguishes_padding_from_longer_input(
+    narrator, tmp_path, seconds, status_code
+):
+    rate = 44100
+    source_path = tmp_path / 'boundary.wav'
+    compressed_path = tmp_path / 'boundary.m4a'
+    t = np.arange(round(seconds * rate), dtype=np.float32) / rate
+    amplitude = np.where(t < 12, 0.0008, 0.12)
+    sf.write(source_path, amplitude * np.sin(2 * np.pi * 179 * t), rate)
+    subprocess.run(
+        [
+            'ffmpeg',
+            '-nostdin',
+            '-v',
+            'error',
+            '-i',
+            str(source_path),
+            '-c:a',
+            'aac',
+            str(compressed_path),
+        ],
+        check=True,
+        timeout=15,
+    )
+
+    response = await narrator.http.post(
+        '/voices/upload?name=boundary',
+        files={'file': ('boundary.m4a', compressed_path.read_bytes(), 'audio/mp4')},
+        data={'consent': 'true'},
+    )
+
+    assert response.status_code == status_code, response.text
+    if status_code == 201:
+        reference = get_voice_registry().identify('boundary', validate=True)
+        info = sf.info(reference.path)
+        assert info.frames == info.samplerate * 120
+    else:
+        assert 'boundary' not in get_voice_registry().list_profiles()
