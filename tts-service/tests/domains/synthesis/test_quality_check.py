@@ -20,8 +20,12 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import asyncio
 import wave
+from unittest.mock import AsyncMock, Mock, patch
+
 import numpy as np
+import pytest
 
 
 def _write_wav(path: str, data: np.ndarray, sr: int = 22050) -> None:
@@ -242,6 +246,109 @@ class TestQualityCheckBoundary:
         assert 'chunk_wav_paths' in params
         assert 'chunk_texts' in params
         assert 'job_id' in params
+
+    @pytest.mark.asyncio
+    async def test_required_wer_gate_rechecks_retry_and_rejects_persistent_mismatch(self, tmp_path):
+        from app.core.exceptions import ChunkExhaustedError
+        from app.domains.synthesis.quality_check import _quality_check_and_resynthesize
+
+        wav_path = str(tmp_path / 'segment.wav')
+        _write_wav(wav_path, _make_speech_like(word_rate=2.0, duration_s=4.0))
+        source = 'one two three four five six seven eight nine ten'
+
+        with (
+            patch(
+                'app.domains.synthesis.quality_check._chunk_passes_acoustic_gate',
+                return_value=(True, ''),
+            ),
+            patch(
+                'app.domains.synthesis.quality_check._transcribe_wav',
+                side_effect=['unrelated first transcript', 'still unrelated'],
+            ) as transcribe,
+            patch(
+                'app.domains.synthesis.quality_check._segment_response_ladder',
+                new=AsyncMock(return_value=wav_path),
+            ),
+            pytest.raises(ChunkExhaustedError, match='transcript gate'),
+        ):
+            await _quality_check_and_resynthesize(
+                [wav_path],
+                [source],
+                'strict-job',
+                None,
+                asyncio.get_running_loop(),
+                None,
+                require_wer_pass=True,
+            )
+
+        assert transcribe.call_count == 2
+
+    def test_transcription_retries_one_transient_pipeline_failure(self):
+        from app.domains.synthesis.quality_check import _transcribe_wav
+
+        pipeline = Mock(side_effect=[RuntimeError('transient decoder failure'), {'text': 'exact'}])
+        with patch(
+            'app.domains.synthesis.quality_check._get_asr_pipeline',
+            return_value=pipeline,
+        ):
+            assert _transcribe_wav('/tmp/segment.wav') == 'exact'
+
+        assert pipeline.call_count == 2
+
+    def test_transcription_enables_timestamps_for_long_form_retry(self):
+        from app.domains.synthesis.quality_check import _transcribe_wav
+
+        pipeline = Mock(
+            side_effect=[
+                RuntimeError('long-form generation requires return_timestamps=True'),
+                {'text': 'exact long transcript'},
+            ]
+        )
+        with patch(
+            'app.domains.synthesis.quality_check._get_asr_pipeline',
+            return_value=pipeline,
+        ):
+            assert _transcribe_wav('/tmp/long-segment.wav') == 'exact long transcript'
+
+        assert pipeline.call_args_list[1] == (
+            ('/tmp/long-segment.wav',),
+            {'return_timestamps': True},
+        )
+
+    @pytest.mark.asyncio
+    async def test_required_wer_gate_accepts_retranscribed_retry(self, tmp_path):
+        from app.domains.synthesis.quality_check import _quality_check_and_resynthesize
+
+        wav_path = str(tmp_path / 'segment.wav')
+        _write_wav(wav_path, _make_speech_like(word_rate=2.0, duration_s=4.0))
+        source = 'one two three four five six seven eight nine ten'
+
+        with (
+            patch(
+                'app.domains.synthesis.quality_check._chunk_passes_acoustic_gate',
+                return_value=(True, ''),
+            ),
+            patch(
+                'app.domains.synthesis.quality_check._transcribe_wav',
+                side_effect=['unrelated first transcript', source],
+            ) as transcribe,
+            patch(
+                'app.domains.synthesis.quality_check._segment_response_ladder',
+                new=AsyncMock(return_value=wav_path),
+            ),
+        ):
+            result = await _quality_check_and_resynthesize(
+                [wav_path],
+                [source],
+                'strict-job',
+                None,
+                asyncio.get_running_loop(),
+                None,
+                require_wer_pass=True,
+            )
+
+        assert result == [wav_path]
+        assert transcribe.call_count == 2
 
 
 class TestDurationRatioCheck:
@@ -533,6 +640,55 @@ class TestResponseLadder:
         src = inspect.getsource(_segment_response_ladder)
         assert 'flagged for review' in src
         assert 'best_path' in src
+
+    @pytest.mark.asyncio
+    async def test_strict_ladder_continues_to_split_after_seed_sweep_wer_failure(self, tmp_path):
+        from app.domains.synthesis.quality_check import _segment_response_ladder
+
+        wav_path = str(tmp_path / 'segment.wav')
+        _write_wav(wav_path, _make_speech_like(word_rate=2.0, duration_s=4.0))
+        source = 'one two three four five six seven eight nine ten'
+
+        with (
+            patch(
+                'app.domains.synthesis.quality_check._detect_mid_phrase_drops',
+                return_value=[],
+            ),
+            patch(
+                'app.domains.synthesis.quality_check._chunk_passes_acoustic_gate',
+                return_value=(True, ''),
+            ),
+            patch(
+                'app.domains.synthesis.quality_check._transcribe_wav',
+                side_effect=['unrelated seed transcript', source],
+            ) as transcribe,
+            patch(
+                'app.domains.synthesis.scorer.compute_composite_score',
+                return_value={'total': 0.1},
+            ),
+            patch(
+                'app.domains.synthesis.service.synthesize_best_of_n',
+                return_value=(wav_path, {'total': 0.1}),
+            ),
+            patch(
+                'app.domains.synthesis.quality_check._split_and_concat_halves',
+                new=AsyncMock(return_value=wav_path),
+            ) as split,
+        ):
+            result = await _segment_response_ladder(
+                0,
+                wav_path,
+                [source],
+                'strict-job',
+                None,
+                asyncio.get_running_loop(),
+                None,
+                required_wer_threshold=0.10,
+            )
+
+        assert result == wav_path
+        split.assert_awaited_once()
+        assert transcribe.call_count == 2
 
 
 class TestRetrySeeds:

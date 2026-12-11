@@ -534,16 +534,35 @@ def _get_asr_pipeline():
 
 
 def _transcribe_wav(wav_path: str) -> str | None:
-    """Transcribe a WAV file with Whisper. Returns None if ASR unavailable."""
+    """Transcribe a WAV file with Whisper. Returns None if ASR is unavailable twice."""
     pipe = _get_asr_pipeline()
     if pipe is None:
         return None
-    try:
-        result = pipe(wav_path)
-        return result.get('text', '') if isinstance(result, dict) else None
-    except Exception as exc:
-        logger.debug('ASR transcription failed for %s: %s', wav_path, exc)
-        return None
+    needs_timestamps = False
+    for attempt in range(2):
+        try:
+            result = pipe(
+                wav_path,
+                **({'return_timestamps': True} if attempt and needs_timestamps else {}),
+            )
+            return result.get('text', '') if isinstance(result, dict) else None
+        except Exception as exc:
+            if attempt == 0:
+                needs_timestamps = 'return_timestamps=True' in str(exc)
+                if needs_timestamps:
+                    logger.warning(
+                        'ASR transcription for %s requires long-form timestamps; '
+                        'retrying with return_timestamps=True: %s',
+                        wav_path,
+                        exc,
+                    )
+                else:
+                    logger.warning(
+                        'ASR transcription failed for %s; retrying once: %s', wav_path, exc
+                    )
+            else:
+                logger.warning('ASR transcription failed twice for %s: %s', wav_path, exc)
+    return None
 
 
 def _normalize_for_wer(text: str) -> str:
@@ -584,6 +603,7 @@ async def _quality_check_and_resynthesize(
     generation_kwargs: dict | None = None,
     wer_threshold: float = 0.10,
     reference_f0: float | None = None,
+    require_wer_pass: bool = False,
 ) -> list[str]:
     """Check each chunk through the acoustic gate; re-synthesize failures.
 
@@ -591,8 +611,15 @@ async def _quality_check_and_resynthesize(
     1. _chunk_passes_acoustic_gate — duration ratio, onset rate, spectral flatness, F0
     2. WER via Whisper (optional, skipped if unavailable or chunk > 2 min)
 
-    Raises ChunkExhaustedError if any chunk fails all 3 retry strategies.
+    When ``require_wer_pass`` is true, every segment must have an available
+    transcript at or below ``wer_threshold``. A retry is transcribed again;
+    acoustic success alone cannot mark source-preserving narration as safe.
+
+    Raises ChunkExhaustedError if any chunk fails all retry strategies or a
+    required post-retry transcript gate.
     """
+    from app.core.exceptions import ChunkExhaustedError
+
     checked_paths = list(chunk_wav_paths)
     resynth_count = 0
 
@@ -622,21 +649,22 @@ async def _quality_check_and_resynthesize(
                 executor,
                 generation_kwargs,
                 reference_f0,
+                required_wer_threshold=wer_threshold if require_wer_pass else None,
             )
             resynth_count += 1
-            continue
 
         # WER check (optional, only for short segments)
         try:
             from pydub import AudioSegment as _AS
 
-            duration_ms = len(_AS.from_wav(wav_path))
+            candidate_path = checked_paths[i]
+            duration_ms = len(_AS.from_wav(candidate_path))
             if (
                 i < len(chunk_texts)
                 and chunk_texts[i].strip()
                 and duration_ms <= _MAX_WER_DURATION_MS
             ):
-                transcript = await loop.run_in_executor(executor, _transcribe_wav, wav_path)
+                transcript = await loop.run_in_executor(executor, _transcribe_wav, candidate_path)
                 if transcript is not None:
                     wer = _word_error_rate(chunk_texts[i], transcript)
                     if wer > wer_threshold:
@@ -647,9 +675,9 @@ async def _quality_check_and_resynthesize(
                             wer * 100,
                             wer_threshold * 100,
                         )
-                        checked_paths[i] = await _segment_response_ladder(
+                        replacement_path = await _segment_response_ladder(
                             i,
-                            wav_path,
+                            candidate_path,
                             chunk_texts,
                             job_id,
                             engine,
@@ -657,10 +685,41 @@ async def _quality_check_and_resynthesize(
                             executor,
                             generation_kwargs,
                             reference_f0,
+                            required_wer_threshold=(wer_threshold if require_wer_pass else None),
                         )
+                        checked_paths[i] = replacement_path
                         resynth_count += 1
+                        if require_wer_pass:
+                            retry_transcript = await loop.run_in_executor(
+                                executor, _transcribe_wav, replacement_path
+                            )
+                            if retry_transcript is None:
+                                raise ChunkExhaustedError(
+                                    'Required transcript check unavailable after retry',
+                                    chunk_idx=i,
+                                )
+                            retry_wer = _word_error_rate(chunk_texts[i], retry_transcript)
+                            if retry_wer > wer_threshold:
+                                raise ChunkExhaustedError(
+                                    'Replacement failed required transcript gate '
+                                    f'(WER {retry_wer:.0%} > {wer_threshold:.0%})',
+                                    chunk_idx=i,
+                                )
+                elif require_wer_pass:
+                    raise ChunkExhaustedError('Required transcript check unavailable', chunk_idx=i)
+            elif require_wer_pass:
+                raise ChunkExhaustedError(
+                    'Required transcript check skipped because segment is empty or too long',
+                    chunk_idx=i,
+                )
+        except ChunkExhaustedError:
+            raise
         except Exception as exc:
             logger.debug('[%s] WER check for chunk %d skipped: %s', job_id, i, exc)
+            if require_wer_pass:
+                raise ChunkExhaustedError(
+                    f'Required transcript check failed: {exc}', chunk_idx=i
+                ) from exc
 
     if resynth_count > 0:
         logger.info('[%s] Re-synthesized %d/%d chunks', job_id, resynth_count, len(chunk_wav_paths))
@@ -678,6 +737,8 @@ async def _check_segment_consistency(
     generation_kwargs: dict | None = None,
     loudness_tolerance_db: float = 3.0,
     reference_f0: float | None = None,
+    require_wer_pass: bool = False,
+    wer_threshold: float = 0.10,
 ) -> list[str]:
     """Re-synthesize segments whose loudness deviates > tolerance_db from the median.
 
@@ -734,6 +795,7 @@ async def _check_segment_consistency(
                 executor,
                 generation_kwargs,
                 reference_f0=reference_f0,
+                required_wer_threshold=wer_threshold if require_wer_pass else None,
             )
             resynth_count += 1
 
@@ -844,10 +906,12 @@ async def _segment_response_ladder(
     executor,
     generation_kwargs: dict | None = None,
     reference_f0: float | None = None,
+    required_wer_threshold: float | None = None,
 ) -> str:
-    """Graduated response when a segment fails the acoustic gate.
+    """Graduated response when a segment fails an acoustic or required WER gate.
 
-    Steps, applied in order, stop at the first one whose output passes the gate:
+    Steps, applied in order, stop at the first output that passes the acoustic
+    gate and, when ``required_wer_threshold`` is set, its transcript gate:
         1. heal — crossfade out 1-3 detected drops in place (cheap, cosmetic).
         2. seed-sweep — synthesize best-of-N with fresh seeds; AR variance often
                         resolves to a clean sample.
@@ -889,13 +953,39 @@ async def _segment_response_ladder(
             best_path = candidate_path
             best_total = t
 
+    async def _passes_required_wer(candidate_path: str, strategy: str) -> bool:
+        """Require a fresh transcript before a strict ladder candidate can win."""
+        if required_wer_threshold is None:
+            return True
+        transcript = await loop.run_in_executor(executor, _transcribe_wav, candidate_path)
+        if transcript is None:
+            logger.warning(
+                '[%s] Chunk %d %s candidate has no transcript — continuing ladder',
+                job_id,
+                chunk_idx,
+                strategy,
+            )
+            return False
+        candidate_wer = _word_error_rate(original_text, transcript)
+        if candidate_wer > required_wer_threshold:
+            logger.warning(
+                '[%s] Chunk %d %s candidate WER=%.0f%% exceeds %.0f%% — continuing ladder',
+                job_id,
+                chunk_idx,
+                strategy,
+                candidate_wer * 100,
+                required_wer_threshold * 100,
+            )
+            return False
+        return True
+
     # ─── Step 1: heal drops in place ─────────────────────────────────────────
     drop_regions = _detect_mid_phrase_drops(wav_path)
     if 1 <= len(drop_regions) <= 3:
         try:
             await loop.run_in_executor(executor, heal_drops, wav_path, drop_regions)
             passed, _reason = _chunk_passes_acoustic_gate(wav_path, word_count, reference_f0)
-            if passed:
+            if passed and await _passes_required_wer(wav_path, 'heal'):
                 logger.info(
                     '[%s] Chunk %d passed after heal (%d drop(s) crossfaded)',
                     job_id,
@@ -926,7 +1016,7 @@ async def _segment_response_ladder(
         )
         _track_if_better(candidate_path, score)
         passed, _reason = _chunk_passes_acoustic_gate(candidate_path, word_count, reference_f0)
-        if passed:
+        if passed and await _passes_required_wer(candidate_path, 'seed-sweep'):
             logger.info(
                 '[%s] Chunk %d passed after seed-sweep (score=%.3f)',
                 job_id,
@@ -954,7 +1044,7 @@ async def _segment_response_ladder(
             except Exception:
                 combined_score = {'total': 1.0}
             passed, _reason = _chunk_passes_acoustic_gate(combined_path, word_count, reference_f0)
-            if passed:
+            if passed and await _passes_required_wer(combined_path, 'split'):
                 logger.info(
                     '[%s] Chunk %d passed after split (score=%.3f)',
                     job_id,
@@ -975,6 +1065,11 @@ async def _segment_response_ladder(
 
     if best_path != wav_path:
         _shutil.copy2(best_path, wav_path)
+    if required_wer_threshold is not None and not await _passes_required_wer(wav_path, 'best-seen'):
+        raise ChunkExhaustedError(
+            'No response-ladder candidate passed the required transcript gate',
+            chunk_idx=chunk_idx,
+        )
     logger.warning(
         '[%s] Chunk %d: gate still failing after heal+sweep+split — '
         'shipping best variant (score=%.3f), flagged for review',
