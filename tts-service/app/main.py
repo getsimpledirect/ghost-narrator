@@ -142,6 +142,16 @@ async def _background_model_loader():
         logger.error(f'Failed to initialize TTS engine (background): {exc}')
 
 
+def _clean_output_directory() -> None:
+    # The single worker owns .work. Completed downloads and configured
+    # storage objects live outside it and survive a restart.
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    work_dir = OUTPUT_DIR / '.work'
+    if work_dir.is_dir():
+        shutil.rmtree(work_dir)
+    work_dir.mkdir(mode=0o700, exist_ok=True)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Application lifespan manager for startup and shutdown."""
@@ -158,13 +168,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Store the task reference to prevent GC and to allow cancellation on shutdown.
     _model_loader_task = asyncio.create_task(_background_model_loader())
 
-    # The single worker owns .work. Completed downloads and configured
-    # storage objects live outside it and survive a restart.
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    work_dir = OUTPUT_DIR / '.work'
-    if work_dir.is_dir():
-        shutil.rmtree(work_dir)
-    work_dir.mkdir(mode=0o700, exist_ok=True)
+    _clean_output_directory()
 
     initialize_executor(MAX_WORKERS)
 

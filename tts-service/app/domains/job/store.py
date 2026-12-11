@@ -42,6 +42,7 @@ from redis.exceptions import WatchError
 
 from app.config import ARTIFACT_DIR_NAME, OUTPUT_DIR, REDIS_JOB_TTL, REDIS_URL
 from app.core.exceptions import JobStoreError
+from app.domains.job.checkpoints import CheckpointConflict, CheckpointRun
 from app.domains.job.state import MAX_RESUME_ATTEMPTS, TERMINAL_STATES
 
 logger = logging.getLogger(__name__)
@@ -264,7 +265,9 @@ class JobStore:
             self._cleanup_expired_memory_jobs()
             return job_id in self.memory_store
 
-    async def create_if_not_exists(self, job_id: str, job_data: dict[str, Any]) -> bool:
+    async def create_if_not_exists(
+        self, job_id: str, job_data: dict[str, Any], *, durable: bool = False
+    ) -> bool:
         """
         Atomically create a job if it does not already exist.
 
@@ -294,6 +297,9 @@ class JobStore:
                 # SET may have succeeded before the reply was lost. Another
                 # submission has to reconcile against the same authoritative store.
                 raise JobStoreError('Unable to confirm job submission') from exc
+
+        if durable:
+            raise JobStoreError('Durable job admission requires Redis')
 
         async with self.lock:
             if job_id in self.memory_store:
@@ -640,6 +646,31 @@ async def reap_orphaned_jobs(job_store: JobStore) -> dict[str, int]:
 
     for job_id, job_data in jobs.items():
         status = job_data.get('status')
+        if job_data.get('article_sha256'):
+            if status in ('admitting', 'queued', 'processing', 'paused'):
+                try:
+                    checkpoint = CheckpointRun(
+                        OUTPUT_DIR,
+                        job_id,
+                        job_data['article_sha256'],
+                        job_data['text'],
+                        job_data['site_slug'],
+                    )
+                    await asyncio.to_thread(checkpoint.mark_reaped)
+                    if await job_store.update(
+                        job_id,
+                        {
+                            'status': 'blocked',
+                            'error': 'Worker interrupted; reconcile the previous attempt before explicit resume',
+                            'safe_to_resume': False,
+                        },
+                        expected_status=status,
+                        expected_created_at=job_data.get('created_at'),
+                    ):
+                        counts['held_private'] += 1
+                except (CheckpointConflict, JobStoreError, OSError, KeyError):
+                    logger.warning('Private job "%s" still needs attempt reconciliation.', job_id)
+            continue
         if status == 'cancelled' and job_data.get('local_path'):
             try:
                 await asyncio.to_thread(

@@ -31,6 +31,13 @@ concatenation, mastering, and storage.
 # The actual job implementation is in app/domains/job/tts_job.py
 # This module provides the main entry point for backward compatibility
 
+import asyncio
+import logging
+
+from app.config import OUTPUT_DIR, STORAGE_BACKEND
+from app.core.exceptions import JobStoreError
+from app.domains.job.checkpoints import CheckpointConflict, CheckpointRun, NarrationStopped
+from app.domains.job.store import get_job_store
 from app.domains.job.tts_job import run_tts_job as _run_tts_job
 
 __all__ = ['run_tts_job']
@@ -42,6 +49,9 @@ async def run_tts_job(
     gcs_object_path: str,
     site_slug: str = 'site',
     preserve_source_wording: bool = False,
+    *,
+    article_sha256: str | None = None,
+    retry_after: int | None = None,
 ) -> None:
     """
     Execute the complete TTS pipeline.
@@ -60,10 +70,35 @@ async def run_tts_job(
         JobDeletedError: If the job is removed by a user during processing.
         RuntimeError: For fatal pipeline initialization or processing failures.
     """
-    await _run_tts_job(
-        job_id,
-        text,
-        gcs_object_path,
-        site_slug,
-        preserve_source_wording,
-    )
+    args = (job_id, text, gcs_object_path, site_slug, preserve_source_wording)
+    if article_sha256 is None:
+        await _run_tts_job(*args)
+        return
+
+    if not preserve_source_wording or STORAGE_BACKEND != 'local':
+        raise ValueError('Resumable narration requires source-preserving mode and local storage')
+    checkpoints = CheckpointRun(OUTPUT_DIR, job_id, article_sha256, text, site_slug)
+    store = get_job_store()
+    try:
+        job = await store.get(job_id, strict=True)
+        if (
+            not job
+            or job.get('article_sha256') != article_sha256
+            or job.get('text') != text
+            or job.get('site_slug') != site_slug
+        ):
+            raise CheckpointConflict('Worker job record does not match the dispatched request')
+        with checkpoints.claim(retry_after):
+            try:
+                await _run_tts_job(*args, checkpoints=checkpoints)
+            except asyncio.CancelledError:
+                checkpoints.uncertain = True
+                raise
+    except (CheckpointConflict, JobStoreError, OSError, NarrationStopped) as exc:
+        # A racing request may already own or have completed this job. Never
+        # overwrite its status from the losing background task.
+        logging.getLogger(__name__).warning(
+            'Private narration dispatch for job "%s" could not proceed (%s).',
+            job_id,
+            type(exc).__name__,
+        )

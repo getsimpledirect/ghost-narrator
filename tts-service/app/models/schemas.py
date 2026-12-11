@@ -80,6 +80,11 @@ class GenerateRequest(BaseModel):
             'output. Defaults to verified except for legacy Ghost or n8n rewrite requests.'
         ),
     )
+    article_sha256: str | None = Field(
+        default=None,
+        pattern=r'^[a-f0-9]{64}$',
+        description='Exact article body digest for opt-in private checkpointing.',
+    )
 
     @field_validator('text')
     @classmethod
@@ -180,6 +185,13 @@ class StatusResponse(BaseModel):
     duration_seconds: Optional[float] = Field(
         default=None, description='Processing duration in seconds.'
     )
+    article_sha256: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    script_sha256: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    verified_clips: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    safe_to_resume: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    artifact_sha256: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    reused_clips: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    generated_clips: int | None = Field(default=None, exclude_if=lambda value: value is None)
 
     voice_profile: str | None = None
     voice_reference_id: str | None = None
