@@ -210,7 +210,8 @@ initial attempt. It checks the application deadline before starting each segment
 An independent worker shutdown deadline is required for real runs.
 
 The runner stores verified WAVs and their receipts under the private output volume.
-Recovery checks article, script, profile, segment and audio digests before reuse.
+Recovery checks article, script, profile, language, segment and audio digests before reuse.
+Older clips without a recorded synthesis language are kept for review and generated again.
 On `completed`, authenticated `GET /tts/download/{job_id}` serves the local MP3.
 The status includes its checksum and the reused and generated clip counts. The
 worker verifies a full decode and checks duration against the assembly before

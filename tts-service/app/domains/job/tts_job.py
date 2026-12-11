@@ -228,12 +228,13 @@ async def run_tts_job(
             expected_fields={'private_attempt': private_attempt} if checkpoints else None,
         )
 
-    verification_mode = initial.get('verification', {}).get(
-        'mode', 'verified' if preserve_source_wording else 'unverified'
-    )
-    verified = checkpoints is not None or verification_mode == 'verified'
     if checkpoints:
         verification_mode = 'verified'
+    else:
+        verification_mode = (initial.get('verification') or {}).get(
+            'mode', 'verified' if preserve_source_wording else 'unverified'
+        )
+    verified = verification_mode == 'verified'
     evidence = SegmentVerification()
     warnings: list[dict] = []
     quality: dict = {}
@@ -373,74 +374,78 @@ async def run_tts_job(
             processing_started = time.time()
             if checkpoints:
                 checkpoints.start_processing(MAX_JOB_DURATION_SECONDS)
-            start_updates = {
-                'status': 'processing',
-                'started_at': processing_started,
-                'model': SELECTED_TTS_MODEL,
-                'generation_config': {
-                    **generation_kwargs,
-                    'language': TTS_LANGUAGE,
-                    'studio_segment_words': get_studio_segment_words(),
-                    'best_of_n': ENGINE_CONFIG.best_of_n,
-                    'mp3_bitrate': MP3_BITRATE,
-                },
-                'progress': {'phase': 'narration'},
-            }
-            while not await update_job(start_updates, expected_status='queued'):
-                current = await job_store.get(job_id, strict=True)
-                if not current or current['status'] != 'paused':
-                    return
-                await _check_status()
-
-            engine.uncancel_job(job_id)
-            failure_code = 'OUTPUT_UNAVAILABLE'
-            operation = 'Could not create the job workspace'
-            if checkpoints:
-                job_dir = checkpoints.work
-                job_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            else:
-                work_dir = OUTPUT_DIR / '.work'
-                work_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-                job_dir = Path(tempfile.mkdtemp(prefix=f'{job_id}-', dir=work_dir))
-            raw_wav = str(job_dir / 'raw.wav')
-            staged_mp3 = job_dir / 'final.mp3'
-            failure_code = 'VOICE_REFERENCE_CHANGED'
-            operation = 'Selected reference is missing or has changed. Submit a new job after checking the voice profile.'
-            voice = await loop.run_in_executor(
-                executor,
-                lambda: get_voice_registry().identify(
-                    initial.get('voice_profile', 'default'),
-                    snapshot=job_dir / 'reference.wav',
-                    validate=not initial.get('voice_reference_id'),
-                ),
-            )
-            expected_reference = initial.get('voice_reference_id')
-            if expected_reference and voice.reference_id != expected_reference:
-                if checkpoints:
-                    raise CheckpointConflict('Voice reference identity changed')
-                raise RuntimeError('Voice reference identity changed')
-            if checkpoints:
-                checkpoints.pin_profile(
-                    {
-                        'model': SELECTED_TTS_MODEL,
-                        'device': DEVICE,
-                        'precision': ENGINE_CONFIG.tts_precision,
-                        'segment_words': get_studio_segment_words(),
+            admission_budget = checkpoints.remaining() if checkpoints else None
+            async with asyncio.timeout(admission_budget):
+                start_updates = {
+                    'status': 'processing',
+                    'started_at': processing_started,
+                    'model': SELECTED_TTS_MODEL,
+                    'generation_config': {
+                        **generation_kwargs,
+                        'language': TTS_LANGUAGE,
+                        'studio_segment_words': get_studio_segment_words(),
                         'best_of_n': ENGINE_CONFIG.best_of_n,
-                        'generation': generation_kwargs,
-                        'voice': sha256_file(voice.path),
-                        'reference_text': sha256_text(voice.transcript),
+                        'mp3_bitrate': MP3_BITRATE,
                     },
-                    language=TTS_LANGUAGE,
+                    'progress': {'phase': 'narration'},
+                }
+                while not await update_job(start_updates, expected_status='queued'):
+                    current = await job_store.get(job_id, strict=True)
+                    if not current or current['status'] != 'paused':
+                        return
+                    await _check_status()
+
+                engine.uncancel_job(job_id)
+                failure_code = 'OUTPUT_UNAVAILABLE'
+                operation = 'Could not create the job workspace'
+                if checkpoints:
+                    job_dir = checkpoints.work
+                    job_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                else:
+                    work_dir = OUTPUT_DIR / '.work'
+                    work_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    job_dir = Path(tempfile.mkdtemp(prefix=f'{job_id}-', dir=work_dir))
+                raw_wav = str(job_dir / 'raw.wav')
+                staged_mp3 = job_dir / 'final.mp3'
+                failure_code = 'VOICE_REFERENCE_CHANGED'
+                operation = 'Selected reference is missing or has changed. Submit a new job after checking the voice profile.'
+                if checkpoints:
+                    checkpoints.remaining()
+                voice = await loop.run_in_executor(
+                    executor,
+                    lambda: get_voice_registry().identify(
+                        initial.get('voice_profile', 'default'),
+                        snapshot=job_dir / 'reference.wav',
+                        validate=not initial.get('voice_reference_id'),
+                    ),
                 )
-                await update_job(
-                    {
-                        'voice_profile': voice.profile,
-                        'voice_reference_id': voice.reference_id,
-                        'input_sha256': sha256_text(text),
-                    }
-                )
-            await _check_status()
+                expected_reference = initial.get('voice_reference_id')
+                if expected_reference and voice.reference_id != expected_reference:
+                    if checkpoints:
+                        raise CheckpointConflict('Voice reference identity changed')
+                    raise RuntimeError('Voice reference identity changed')
+                if checkpoints:
+                    checkpoints.pin_profile(
+                        {
+                            'model': SELECTED_TTS_MODEL,
+                            'device': DEVICE,
+                            'precision': ENGINE_CONFIG.tts_precision,
+                            'segment_words': get_studio_segment_words(),
+                            'best_of_n': ENGINE_CONFIG.best_of_n,
+                            'generation': generation_kwargs,
+                            'voice': sha256_file(voice.path),
+                            'reference_text': sha256_text(voice.transcript),
+                        },
+                        language=TTS_LANGUAGE,
+                    )
+                    await update_job(
+                        {
+                            'voice_profile': voice.profile,
+                            'voice_reference_id': voice.reference_id,
+                            'input_sha256': sha256_text(text),
+                        }
+                    )
+                await _check_status()
             failure_code = 'SYNTHESIS_FAILED'
             operation = 'Speech synthesis failed'
             # Hard wall-clock limit — if the job hangs (stuck synthesis, OOM recovery,

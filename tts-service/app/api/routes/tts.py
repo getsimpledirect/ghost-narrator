@@ -425,7 +425,7 @@ def _private_job_status(checkpoints: CheckpointRun, job: dict) -> dict:
                 or type(outcome.get('verified_clips')) is not int
             ):
                 raise CheckpointConflict('Invalid private attempt outcome')
-            status = {**job, **outcome}
+            status = {**job, 'artifact': None, 'verification': None, **outcome}
             if status['safe_to_resume'] and checkpoints.worker_is_active():
                 status['safe_to_resume'] = False
             return status

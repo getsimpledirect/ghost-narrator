@@ -297,6 +297,13 @@ async def test_private_replay_blocks_when_completed_preview_is_unavailable(fixtu
 
 @pytest.mark.asyncio
 async def test_status_poll_cannot_drop_queued_retry(fixture, monkeypatch):
+    read_job = fixture.store.get
+
+    async def get_redis_snapshot(job_id, **kwargs):
+        record = await read_job(job_id, **kwargs)
+        return dict(record) if record is not None else None
+
+    monkeypatch.setattr(fixture.store, 'get', get_redis_snapshot)
     fixture.behavior['fail_transcript'] = fixture.texts[1]
     await fixture.run()
     fixture.behavior.clear()
@@ -425,6 +432,86 @@ async def test_invalid_clip_is_not_reused(fixture, invalid):
 
 
 @pytest.mark.asyncio
+async def test_legacy_clips_without_language_are_preserved_and_regenerated(fixture):
+    fixture.behavior['fail_transcript'] = fixture.texts[1]
+    await fixture.run()
+
+    profile = fixture.run_dir / 'profile.json'
+    profile.write_text(json.dumps({'sha256': json.loads(profile.read_text())['sha256']}))
+    old_clip = fixture.run_dir / 'clip-0000.json'
+    old_receipt = json.loads(old_clip.read_text())
+    old_receipt.pop('language')
+    old_clip.write_text(json.dumps(old_receipt))
+    old_audio = (fixture.run_dir / 'clip-0000.wav').read_bytes()
+    fixture.behavior.clear()
+    fixture.calls.clear()
+
+    await fixture.run(retry_after=1)
+
+    status = await tts_api.get_status(JOB)
+    assert status.status == 'completed'
+    assert status.reused_clips == 0
+    assert status.generated_clips == 3
+    assert fixture.calls == fixture.texts
+    assert json.loads(old_clip.read_text()) == old_receipt
+    assert (fixture.run_dir / 'clip-0000.wav').read_bytes() == old_audio
+    new_receipt = json.loads((fixture.run_dir / 'clip-v2-0000.json').read_text())
+    assert new_receipt['language'] == tts_job.TTS_LANGUAGE
+
+
+@pytest.mark.asyncio
+async def test_legacy_completed_preview_downloads_with_its_stored_checksum(fixture):
+    await fixture.run()
+    receipt_path = fixture.run_dir / 'attempt.json'
+    receipt = json.loads(receipt_path.read_text())
+    checksum = receipt['outcome']['artifact_sha256']
+    receipt['outcome'].pop('artifact')
+    receipt['outcome'].pop('verification')
+    receipt_path.write_text(json.dumps(receipt))
+
+    status = await tts_api.get_status(JOB)
+    assert status.status == 'completed'
+    assert status.artifact_sha256 == checksum
+    assert status.artifact is None
+    assert status.verification is None
+    response = await tts_api.download(JOB)
+    try:
+        assert response.headers['etag'] == f'"{checksum}"'
+        assert hashlib.file_digest(response._audio, 'sha256').hexdigest() == checksum
+    finally:
+        response._audio.close()
+
+
+@pytest.mark.asyncio
+async def test_slow_processing_transition_cannot_start_voice_snapshot(fixture, monkeypatch):
+    monotonic = 0.0
+    write = fixture.store.update
+    registry = Mock()
+
+    async def slow_processing(job_id, changes, **kwargs):
+        nonlocal monotonic
+        result = await write(job_id, changes, **kwargs)
+        if changes.get('status') == 'processing':
+            monotonic = 2.0
+        return result
+
+    monkeypatch.setattr(
+        checkpoints,
+        'time',
+        SimpleNamespace(time=checkpoints.time.time, monotonic=lambda: monotonic),
+    )
+    monkeypatch.setattr(tts_job, 'MAX_JOB_DURATION_SECONDS', 1)
+    monkeypatch.setattr(tts_job, 'get_voice_registry', registry)
+    monkeypatch.setattr(fixture.store, 'update', slow_processing)
+
+    await fixture.run()
+
+    registry.assert_not_called()
+    assert not fixture.calls
+    assert (await fixture.store.get(JOB))['status'] == 'stopped'
+
+
+@pytest.mark.asyncio
 async def test_slow_status_read_cannot_dispatch_clip_after_deadline(fixture, monkeypatch):
     monotonic = 0.0
     starting_synthesis = False
@@ -444,7 +531,9 @@ async def test_slow_status_read_cannot_dispatch_clip_after_deadline(fixture, mon
         return result
 
     monkeypatch.setattr(
-        checkpoints, 'time', SimpleNamespace(time=checkpoints.time.time, monotonic=lambda: monotonic)
+        checkpoints,
+        'time',
+        SimpleNamespace(time=checkpoints.time.time, monotonic=lambda: monotonic),
     )
     monkeypatch.setattr(tts_job, 'MAX_JOB_DURATION_SECONDS', 1)
     monkeypatch.setattr(checkpoints.CheckpointRun, 'restore_clip', observe_clip)
@@ -683,9 +772,7 @@ async def test_queued_job_holds_after_worker_loses_redis(fixture, monkeypatch, p
 
 @pytest.mark.asyncio
 async def test_expired_local_attempt_overrides_queued_redis_with_worker_lock_held(fixture):
-    attempt = checkpoints.CheckpointRun(
-        fixture.output_dir, JOB, ARTICLE, SCRIPT, 'founder-reality'
-    )
+    attempt = checkpoints.CheckpointRun(fixture.output_dir, JOB, ARTICLE, SCRIPT, 'founder-reality')
     with attempt.claim(None):
         attempt.start_processing(0)
         assert (await fixture.store.get(JOB))['status'] == 'queued'

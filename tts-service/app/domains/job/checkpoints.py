@@ -133,6 +133,8 @@ class CheckpointRun:
         self.attempt_file = self.directory / 'attempt.json'
         self.attempt = 0
         self.profile = ''
+        self.language: str | None = None
+        self._clip_prefix = 'clip'
         self.uncertain = False
         self.deadline = float('inf')
 
@@ -251,21 +253,26 @@ class CheckpointRun:
     def pin_profile(self, profile: dict, *, language: str | None = None) -> None:
         self.profile = sha256_text(json.dumps(profile, sort_keys=True, allow_nan=False))
         path = self.directory / 'profile.json'
-        binding = {'sha256': self.profile}
+        legacy = {'sha256': self.profile}
+        binding = dict(legacy)
+        saved = json.loads(path.read_text()) if path.exists() else None
         if language is not None:
             binding['language'] = language
-        if path.exists():
-            saved = json.loads(path.read_text())
-            if saved == binding:
-                return
-            if language is None or saved != {'sha256': self.profile}:
-                raise CheckpointConflict(
-                    'Narration profile changed; reconcile the original worker profile'
-                )
-        _write_json(path, binding)
+            if saved in (legacy, {**binding, 'legacy_clips': True}):
+                # Older receipts never bound the synthesis language. Keep
+                # them available for reconciliation and cache new clips separately.
+                self._clip_prefix = 'clip-v2'
+                binding['legacy_clips'] = True
+        if saved is not None and saved not in (legacy, binding):
+            raise CheckpointConflict(
+                'Narration profile changed; reconcile the original worker profile'
+            )
+        if saved != binding:
+            _write_json(path, binding)
+        self.language = language
 
     def _clip(self, index: int, text: str) -> tuple[Path, Path, dict]:
-        audio = self.directory / f'clip-{index:04d}.wav'
+        audio = self.directory / f'{self._clip_prefix}-{index:04d}.wav'
         receipt = {
             **self.request,
             'profile': self.profile,
@@ -273,6 +280,8 @@ class CheckpointRun:
             'text': sha256_text(text),
             'verification': VERIFICATION,
         }
+        if self.language is not None:
+            receipt['language'] = self.language
         return audio, audio.with_suffix('.json'), receipt
 
     def restore_clip(self, index: int, text: str, destination: Path, timeout: float) -> bool:
