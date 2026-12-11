@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import shutil
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Optional
 
 from app.domains.storage.base import StorageBackend
@@ -66,13 +67,34 @@ class LocalStorageBackend(StorageBackend):
         from app.config import RESERVED_OUTPUT_DIRS
 
         root = self._output_dir.resolve()
-        relative = dest.resolve().relative_to(root)
-        if relative.parts and relative.parts[0].casefold() in RESERVED_OUTPUT_DIRS:
+        target = dest.resolve()
+        relative = target.relative_to(root)
+        if not relative.parts or relative.parts[0].casefold() in RESERVED_OUTPUT_DIRS:
             raise ValueError('Storage path belongs to a reserved output directory')
 
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if local_path != dest:
-            shutil.copy2(local_path, dest)
+        if len(relative.parts) == 1 and relative.suffix.casefold() == '.mp3':
+            from app.domains.job.store import get_job_store
+
+            # Older jobs published their canonical download in the export namespace.
+            job = await get_job_store().get(relative.stem.casefold(), strict=True)
+            canonical = job.get('local_path') if job else None
+            if canonical:
+                path = Path(canonical)
+                if (
+                    path.parent.resolve() == root
+                    and path.name.casefold() == relative.name.casefold()
+                ):
+                    raise ValueError('Storage path belongs to an existing canonical download')
+
+        if local_path.resolve() != target:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(dir=target.parent, prefix='.export-', delete=False) as staging:
+                stage = Path(staging.name)
+            try:
+                shutil.copy2(local_path, stage)
+                stage.replace(target)
+            finally:
+                stage.unlink(missing_ok=True)
         relative_path = dest.relative_to(self._output_dir).as_posix()
         return f'local://{relative_path}'
 

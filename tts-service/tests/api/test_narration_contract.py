@@ -105,6 +105,7 @@ async def narrator(tmp_path, monkeypatch):
     monkeypatch.setattr(tts_job, 'OUTPUT_DIR', output)
     monkeypatch.setattr(tts, 'OUTPUT_DIR', output)
     monkeypatch.setattr(tts, 'get_job_store', lambda: job_store)
+    monkeypatch.setattr(store, 'get_job_store', lambda: job_store)
     monkeypatch.setattr(tts, 'N8N_CALLBACK_URL', '')
     monkeypatch.setattr(tts_job, 'get_job_store', lambda: job_store)
     backend = LocalStorageBackend(output_dir=str(output))
@@ -702,6 +703,7 @@ async def test_local_exports_cannot_overwrite_verified_downloads(narrator):
 
 async def test_legacy_flat_download_and_terminal_delete(narrator):
     await upload(narrator.http, 'alpha', 143)
+    await upload(narrator.http, 'beta', 217)
     await submit(narrator.http, 'modern-source')
     source = await narrator.store.get('modern-source')
     audio = Path(source['local_path']).read_bytes()
@@ -709,9 +711,31 @@ async def test_legacy_flat_download_and_terminal_delete(narrator):
     legacy_path.write_bytes(audio)
     await narrator.store.set('legacy-flat', {'status': 'completed', 'local_path': str(legacy_path)})
 
-    response = await narrator.http.get('/tts/download/legacy-flat', headers={'Range': 'bytes=2-7'})
+    async def attempt_export_after_response_start(scope, receive, send):
+        async def send_after_export_attempt(message):
+            if message['type'] == 'http.response.start':
+                submission = await submit(
+                    narrator.http,
+                    'legacy-collision',
+                    voice_profile='beta',
+                    storage_path=legacy_path.name,
+                )
+                assert submission.status_code == 202
+                collision = await status(narrator.http, 'legacy-collision')
+                assert collision['status'] == 'failed', collision
+                assert collision['error_code'] == 'STORAGE_UPLOAD_FAILED'
+            await send(message)
+
+        await main.app(scope, receive, send_after_export_attempt)
+
+    transport = httpx.ASGITransport(app=attempt_export_after_response_start)
+    async with httpx.AsyncClient(
+        transport=transport, base_url='http://test', headers=AUTH
+    ) as client:
+        response = await client.get('/tts/download/legacy-flat', headers={'Range': 'bytes=2-7'})
     assert response.status_code == 206
     assert response.content == audio[2:8]
+    assert legacy_path.read_bytes() == audio
     cancelled = await narrator.http.delete('/tts/legacy-flat?cancel_only=true')
     assert cancelled.status_code == 409
     assert legacy_path.is_file()
