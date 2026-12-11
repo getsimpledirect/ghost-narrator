@@ -28,7 +28,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import app.domains.job.tts_job as _tts_job_module
-from app.core.exceptions import SynthesisError
+from app.core.exceptions import JobStoreError, SynthesisError
 from app.domains.job.runner import run_tts_job
 from app.domains.job.tts_job import get_gpu_semaphore
 
@@ -119,8 +119,24 @@ def _make_mock_executor():
 
 
 @pytest.mark.asyncio
-async def test_run_tts_job_success(mock_job_store, mock_tts_engine, mock_storage_backend):
-    mock_job_store.get.return_value = {'status': 'processing'}
+@pytest.mark.parametrize('completion', ['success', 'write_failed', 'ack_lost'])
+async def test_run_tts_job_tracks_published_artifact(
+    mock_job_store, mock_tts_engine, mock_storage_backend, completion
+):
+    saved = {'status': 'queued', 'created_at': 123.0}
+    mock_job_store.get.side_effect = lambda *_args, **_kwargs: dict(saved)
+    paths_at_link = []
+
+    def update(_job_id, values, **_kwargs):
+        completing = values.get('status') == 'completed'
+        if completing and completion == 'write_failed':
+            raise JobStoreError('Completion write failed')
+        saved.update(values)
+        if completing and completion == 'ack_lost':
+            raise JobStoreError('Completion acknowledgement lost')
+        return True
+
+    mock_job_store.update.side_effect = update
 
     job_id = 'test-job-123'
     text = 'Hello world. This is a test.'
@@ -170,7 +186,8 @@ async def test_run_tts_job_success(mock_job_store, mock_tts_engine, mock_storage
         patch.object(Path, 'mkdir'),
         patch.object(Path, 'exists', return_value=True),
         patch.object(Path, 'stat') as mock_stat,
-        patch.object(Path, 'hardlink_to'),
+        patch.object(Path, 'hardlink_to') as link,
+        patch.object(Path, 'unlink') as unlink,
     ):
         mock_audio_segment.from_wav.return_value = MagicMock(duration_seconds=1.0)
         mock_audio_segment.from_file.return_value = MagicMock(duration_seconds=1.0)
@@ -179,15 +196,17 @@ async def test_run_tts_job_success(mock_job_store, mock_tts_engine, mock_storage
         mock_stat.return_value.st_size = 1024 * 1024
         mock_shutil.copy2.return_value = None
         mock_synth.return_value = ('/tmp/single_shot.wav', {'total': 0.0})
+        link.side_effect = lambda _source: paths_at_link.append(saved.get('local_path'))
 
         await run_tts_job(job_id, text, storage_path)
 
-        statuses = [
-            call.args[1].get('status')
-            for call in mock_job_store.update.call_args_list
-            if isinstance(call.args[1], dict)
-        ]
-        assert 'completed' in statuses
+        assert paths_at_link == [saved['local_path']]
+        if completion == 'write_failed':
+            assert saved['status'] == 'failed'
+            unlink.assert_called_once_with(missing_ok=True)
+        else:
+            assert saved['status'] == 'completed'
+            unlink.assert_not_called()
 
 
 @pytest.mark.asyncio

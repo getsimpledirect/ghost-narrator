@@ -34,6 +34,8 @@ import numpy as np
 import soundfile as _sf
 from pydub import AudioSegment as _AudioSegment
 
+from app.config import TTS_LANGUAGE
+
 logger = logging.getLogger(__name__)
 
 # Maximum audio duration for WER checking. Transcribing a full single-shot
@@ -514,12 +516,16 @@ def _get_asr_pipeline():
                 except Exception:
                     _asr_on_gpu = False
             _asr_device = 0 if _asr_on_gpu else 'cpu'
+            language = TTS_LANGUAGE.lower().split('-', 1)[0]
+            generation = {'task': 'transcribe'}
+            if language != 'auto':
+                generation['language'] = language
 
             _asr_pipeline = _hf_pipeline(
                 'automatic-speech-recognition',
                 model='openai/whisper-base',
                 device=_asr_device,
-                generate_kwargs={'language': 'english'},
+                generate_kwargs=generation,
             )
             logger.info(
                 'Whisper base ASR pipeline loaded on %s (tier=%s)',

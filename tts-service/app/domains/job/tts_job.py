@@ -696,17 +696,23 @@ async def run_tts_job(
         verified_outcome = 'passed' if verified else 'skipped'
 
         await _check_status()
-        await update_job(
-            {
-                'progress': {
-                    'phase': 'upload',
-                    'segments_completed': segment_count,
-                    'segments_total': segment_count,
-                }
-            },
-        )
         failure_code = 'STORAGE_UPLOAD_FAILED'
         operation = 'Could not store the generated MP3'
+        artifact_dir = OUTPUT_DIR / ARTIFACT_DIR_NAME
+        artifact_dir.mkdir(mode=0o700, exist_ok=True)
+        published_path = artifact_dir / f'{job_dir.name}.mp3'
+        # Record the cleanup path before creating the durable link. A restart
+        # or an uncertain completion write can leave the job processing.
+        upload = {
+            'local_path': str(published_path),
+            'progress': {
+                'phase': 'upload',
+                'segments_completed': segment_count,
+                'segments_total': segment_count,
+            },
+        }
+        while not await update_job(upload, expected_status='processing'):
+            await _check_status()
         with _span('tts.storage_upload'):
             backend = get_storage_backend()
             audio_uri = await asyncio.wait_for(
@@ -717,9 +723,6 @@ async def run_tts_job(
             raise StorageUploadError('Storage backend returned no artifact location')
 
         await _check_status()
-        artifact_dir = OUTPUT_DIR / ARTIFACT_DIR_NAME
-        artifact_dir.mkdir(mode=0o700, exist_ok=True)
-        published_path = artifact_dir / f'{job_dir.name}.mp3'
         published_path.hardlink_to(staged_mp3)
         final_mp3 = published_path
         finished = time.time()
@@ -803,6 +806,8 @@ async def run_tts_job(
         ):
             from app.api.routes.metrics import record_job_failed
 
+            if final_mp3 is not None:
+                final_mp3.unlink(missing_ok=True)
             record_job_failed()
             await notify_job_failed(job_id, operation)
         return
