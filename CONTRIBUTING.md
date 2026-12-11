@@ -74,6 +74,18 @@ pytest tests/ -v
 - **Shell scripts**: Use `shellcheck` for linting
 - **Commit messages**: Conventional Commits format
 
+## Publishing a release
+
+Pull requests and ordinary pushes to `main` run validation. For a public release, the authorized release operator first confirms approval and passing CI for the current `main` commit. Then run **Version and tag** in GitHub Actions with `main` selected, or dispatch it with the GitHub CLI.
+
+```bash
+gh workflow run versioning.yml --ref main
+```
+
+The versioning workflow uses the existing `RELEASE_TOKEN` secret to fetch full history and run Python Semantic Release. It updates the version and changelog and pushes the version tag when a release is warranted. The existing [tag workflow](.github/workflows/release.yml) runs on `v*` tag pushes and publishes the GitHub release with its generated title and notes. Check both runs and verify the resulting tag and release.
+
+If checkout fails, have the release owner verify the publishing credential and its repository access. Tag pushes made with the workflow's built-in `GITHUB_TOKEN` do not start the tag workflow. Before retrying a failed release, check whether it already created a version commit, tag or GitHub release.
+
 ## License
 
 By contributing, you agree that your contributions will be licensed under the [MIT License](LICENSE).
