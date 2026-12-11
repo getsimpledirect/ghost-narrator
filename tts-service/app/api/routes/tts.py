@@ -631,9 +631,7 @@ async def _finish_terminal_delete(
     removed = False
     try:
         try:
-            await run_in_threadpool(
-                remove_local_download, OUTPUT_DIR, job_id, local_path, allow_legacy=True
-            )
+            await run_in_threadpool(_remove_local_download, job_id, local_path)
         except (OSError, ValueError) as exc:
             raise api_error(
                 503, 'ARTIFACT_DELETE_FAILED', 'Unable to remove the local download'
@@ -654,6 +652,10 @@ async def _finish_terminal_delete(
                 logger.error(
                     'Unable to release cleanup claim for job "%s". Inspect job state.', job_id
                 )
+
+
+def _remove_local_download(job_id: str, local_path: str | None) -> None:
+    remove_local_download(OUTPUT_DIR, job_id, local_path, allow_legacy=True)
 
 
 # Default page size for /tts/jobs when the caller doesn't pass `?limit=`.
