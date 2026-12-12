@@ -36,11 +36,55 @@ import logging
 
 from app.config import OUTPUT_DIR, STORAGE_BACKEND
 from app.core.exceptions import JobStoreError
-from app.domains.job.checkpoints import CheckpointConflict, CheckpointRun, NarrationStopped
+from app.domains.job.checkpoints import (
+    CheckpointConflict,
+    CheckpointRun,
+    NarrationStopped,
+    admission_fence,
+)
+from app.domains.job.state import TERMINAL_STATES
 from app.domains.job.store import get_job_store
 from app.domains.job.tts_job import run_tts_job as _run_tts_job
 
 __all__ = ['run_tts_job']
+
+
+async def _admit_attempt(store, job_id, checkpoints, previous, binding):
+    # Re-read while holding the attempt lock, then fence the write against that
+    # same Redis epoch, status, attempt and request.
+    job = await store.get(job_id, strict=True)
+    if (
+        not job
+        or admission_fence(job) != previous
+        or any(job.get(field) != value for field, value in binding.items())
+    ):
+        raise CheckpointConflict('Worker job record changed before attempt admission')
+    if not await store.update(
+        job_id,
+        {
+            'status': 'queued',
+            'private_attempt': checkpoints.attempt,
+            'artifact': None,
+            'artifact_sha256': None,
+            'verification': {'mode': 'verified', 'status': 'pending'},
+            'error': None,
+            'safe_to_resume': False,
+            'verified_clips': 0,
+            'reused_clips': None,
+            'generated_clips': None,
+            'completed_at': None,
+            '_worker_state_unknown': False,
+            'local_path': None,
+        },
+        expected_status=previous['status'],
+        expected_fields={
+            **binding,
+            'created_at': previous['created_at'],
+            'private_attempt': previous['private_attempt'],
+        },
+    ):
+        raise CheckpointConflict('Worker job record changed during attempt admission')
+    return job
 
 
 async def run_tts_job(
@@ -81,16 +125,24 @@ async def run_tts_job(
     store = get_job_store()
     try:
         job = await store.get(job_id, strict=True)
+        binding = {'article_sha256': article_sha256, 'text': text, 'site_slug': site_slug}
         if (
             not job
-            or job.get('article_sha256') != article_sha256
-            or job.get('text') != text
-            or job.get('site_slug') != site_slug
+            or job.get('status') in TERMINAL_STATES
+            or any(job.get(field) != value for field, value in binding.items())
         ):
             raise CheckpointConflict('Worker job record does not match the dispatched request')
-        with checkpoints.claim(retry_after):
+        previous = admission_fence(job)
+        with checkpoints.claim(retry_after, job=job):
             try:
-                await _run_tts_job(*args, checkpoints=checkpoints)
+                admitted = await _admit_attempt(store, job_id, checkpoints, previous, binding)
+            except (CheckpointConflict, JobStoreError):
+                # No synthesis has started. Persist the failed claim without
+                # writing to a Redis row whose state might have changed.
+                checkpoints.record_admission_failure(previous)
+                raise
+            try:
+                await _run_tts_job(*args, checkpoints=checkpoints, admitted_job=admitted)
             except asyncio.CancelledError:
                 checkpoints.uncertain = True
                 raise

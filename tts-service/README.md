@@ -236,9 +236,14 @@ An application timeout after the first accepted clip can return this status.
 ```
 
 The verified count records accepted clips before the stop. Retry with the existing
-`POST /tts/resume/{job_id}` only after reconciling the previous attempt. A timed-out
-executor can still be running, so the active worker retains its lock until process
-exit. An explicit resume after restart checks the observed attempt and its
+`POST /tts/resume/{job_id}` only after reconciling the previous attempt. The
+response reports `admitting` while the background worker confirms the retry
+in Redis. If confirmation fails before synthesis, the attempt still counts
+toward the limit. Poll after Redis returns. If the worker can verify the same
+job record and still has an attempt available, status allows another explicit
+resume. If its local outcome could not be recorded, reconcile before retrying.
+A timed-out executor can still be running, so the active worker retains its lock
+until process exit. An explicit resume after restart checks the observed attempt and its
 eligibility under the lock before reusing any clip. A completed attempt cannot
 be reopened. The worker allows three attempts per job, including the
 initial attempt. It checks the application deadline before starting each segment.

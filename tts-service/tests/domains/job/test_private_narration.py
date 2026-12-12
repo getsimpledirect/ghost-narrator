@@ -21,7 +21,7 @@ import pytest
 from fastapi import BackgroundTasks, HTTPException
 
 from app.api.routes import tts as tts_api
-from app.core.exceptions import ChunkExhaustedError
+from app.core.exceptions import ChunkExhaustedError, JobStoreError
 from app.domains.job import checkpoints, runner, tts_job
 from app.domains.job.store import JobStore, reap_orphaned_jobs
 from app.models.schemas import GenerateRequest
@@ -246,7 +246,7 @@ async def test_restart_reuses_two_verified_clips_and_generates_only_one(fixture,
     fixture.calls.clear()
     first, second = BackgroundTasks(), BackgroundTasks()
     for tasks in (first, second):
-        assert (await tts_api.resume_job(tasks, JOB)).status == 'queued'
+        assert (await tts_api.resume_job(tasks, JOB)).status == 'admitting'
     await asyncio.gather(first(), second())
     ready = await fixture.store.get(JOB)
     assert ready['status'] == 'completed', ready
@@ -309,7 +309,7 @@ async def test_status_poll_cannot_drop_queued_retry(fixture, monkeypatch):
     fixture.behavior.clear()
     fixture.calls.clear()
     tasks = BackgroundTasks()
-    assert (await tts_api.resume_job(tasks, JOB)).status == 'queued'
+    assert (await tts_api.resume_job(tasks, JOB)).status == 'admitting'
 
     poll_observed = Event()
     release_poll = Event()
@@ -343,6 +343,194 @@ async def test_status_poll_cannot_drop_queued_retry(fixture, monkeypatch):
     assert status.reused_clips == 1
     assert status.generated_clips == 2
     assert fixture.calls == fixture.texts[1:]
+
+
+async def _failed_resume_fixture(fixture, monkeypatch, fault, prior_attempt):
+    # Give the fixture a durable row epoch so replacing the row can be distinguished
+    # from retrying the same request.
+    await fixture.store.update(JOB, {'created_at': 123.0})
+    fixture.behavior['fail_transcript'] = fixture.texts[1]
+    for attempt in range(prior_attempt):
+        await fixture.run(retry_after=attempt or None)
+    fixture.behavior.clear()
+    fixture.calls.clear()
+    read_job = fixture.store.get
+    update_job = fixture.store.update
+    record = dict(await read_job(JOB, strict=True))
+    assert record['status'] == 'blocked'
+    assert record['private_attempt'] == prior_attempt
+
+    attempt = prior_attempt + 1
+    checkpoint = checkpoints.CheckpointRun(
+        fixture.output_dir, JOB, ARTICLE, SCRIPT, 'founder-reality'
+    )
+    injection = SimpleNamespace(fired=False, offline=False)
+
+    async def get(job, *, strict=False):
+        receipt = checkpoint.read_attempt()
+        if (
+            not injection.fired
+            and fault == 'strict_read'
+            and strict
+            and receipt
+            and receipt['attempt'] == attempt
+        ):
+            injection.fired = injection.offline = True
+        if injection.offline:
+            assert strict
+            raise JobStoreError('Injected Redis read failure during retry admission')
+        row = await read_job(job, strict=strict)
+        return dict(row) if row is not None else None
+
+    async def update(job, data, **guards):
+        if (
+            not injection.fired
+            and data.get('status') == 'queued'
+            and data.get('private_attempt') == attempt
+        ):
+            assert checkpoint.read_attempt()['attempt'] == attempt
+            injection.fired = True
+            if fault == 'cas_false':
+                # A foreign epoch claimed the row between the strict read and CAS.
+                assert await update_job(job, {'created_at': 124.0})
+                assert not await update_job(job, data, **guards)
+                return False
+            if fault == 'lost_ack':
+                assert await update_job(job, data, **guards)
+            else:
+                assert fault == 'no_commit'
+            injection.offline = True
+            raise JobStoreError('Injected Redis write failure during retry admission')
+        return await update_job(job, data, **guards)
+
+    monkeypatch.setattr(fixture.store, 'get', get)
+    monkeypatch.setattr(fixture.store, 'update', update)
+    return checkpoint, injection, read_job, update_job, record
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('prior_attempt', [1, 2])
+@pytest.mark.parametrize('fault', ['no_commit', 'lost_ack', 'cas_false', 'strict_read'])
+async def test_resume_admission_failure_recovers(fixture, monkeypatch, fault, prior_attempt):
+    checkpoint, injection, read_job, update_job, before = await _failed_resume_fixture(
+        fixture, monkeypatch, fault, prior_attempt
+    )
+
+    tasks = BackgroundTasks()
+    accepted = await tts_api.resume_job(tasks, JOB)
+    assert len(tasks.tasks) == 1
+    await tasks()
+    assert injection.fired
+    assert not fixture.calls
+    assert not checkpoint.worker_is_active()
+    receipt = checkpoint.read_attempt()
+    assert receipt['attempt'] == prior_attempt + 1
+
+    raw = await read_job(JOB, strict=True)
+    if fault == 'lost_ack':
+        assert (raw['status'], raw['private_attempt']) == ('queued', prior_attempt + 1)
+        assert raw['created_at'] == before['created_at']
+    elif fault == 'cas_false':
+        assert raw == {**before, 'created_at': 124.0}
+    else:
+        assert raw == before
+
+    if injection.offline or fault == 'cas_false':
+        status = await tts_api.get_status(JOB)
+        assert status.status == 'blocked'
+        assert 'Worker state is unknown' in status.error
+        assert status.safe_to_resume is False
+        assert status.artifact is None
+        retry = BackgroundTasks()
+        with pytest.raises(HTTPException) as rejected:
+            await tts_api.resume_job(retry, JOB)
+        assert rejected.value.status_code == 409
+        assert not retry.tasks
+    injection.offline = False
+    if fault == 'cas_false':
+        # Restore the original row identity. The foreign epoch was not overwritten.
+        assert await update_job(JOB, {'created_at': before['created_at']})
+
+    exhausted = prior_attempt == 2
+    status = await tts_api.get_status(JOB)
+    assert status.status == ('stopped' if exhausted else 'blocked')
+    assert status.safe_to_resume is not exhausted
+    assert status.artifact is None and status.artifact_sha256 is None
+    assert 'outcome' in receipt and 'reaped' not in receipt
+    raw = dict(await read_job(JOB, strict=True))
+    await reap_orphaned_jobs(fixture.store)
+    assert await read_job(JOB, strict=True) == raw
+    checkpoint.mark_reaped()
+    assert checkpoint.read_attempt() == receipt
+    assert accepted.status == 'admitting'
+
+    first, duplicate = BackgroundTasks(), BackgroundTasks()
+    if exhausted:
+        assert 'attempt limit reached' in status.error
+        with pytest.raises(HTTPException) as rejected:
+            await tts_api.resume_job(first, JOB)
+        assert rejected.value.status_code == 409
+        assert not first.tasks
+        assert checkpoint.read_attempt() == receipt
+        assert not fixture.calls
+        return
+
+    for retry in (first, duplicate):
+        assert (await tts_api.resume_job(retry, JOB)).status == 'admitting'
+    await asyncio.gather(first(), duplicate())
+    finished = await tts_api.get_status(JOB)
+    assert finished.status == 'completed'
+    assert finished.reused_clips == 1
+    assert finished.artifact_sha256
+    assert fixture.calls == fixture.texts[1:]
+    assert checkpoint.read_attempt()['attempt'] == checkpoints.MAX_PRIVATE_ATTEMPTS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('prior_attempt', [1, 2])
+async def test_resume_admission_outcome_write_failure_requires_reaping(
+    fixture, monkeypatch, prior_attempt
+):
+    checkpoint, injection, _, _, _ = await _failed_resume_fixture(
+        fixture, monkeypatch, 'no_commit', prior_attempt
+    )
+
+    def unavailable(self, outcome):
+        raise OSError('Injected local outcome write failure')
+
+    tasks = BackgroundTasks()
+    await tts_api.resume_job(tasks, JOB)
+    with monkeypatch.context() as patch:
+        patch.setattr(checkpoints.CheckpointRun, 'record_outcome', unavailable)
+        await tasks()
+    assert injection.fired
+    injection.offline = False
+    receipt = checkpoint.read_attempt()
+    assert receipt['attempt'] == prior_attempt + 1
+    assert 'outcome' not in receipt and 'reaped' not in receipt
+    assert not checkpoint.worker_is_active()
+    status = await tts_api.get_status(JOB)
+    assert 'Worker state is unknown' in status.error
+    assert not status.safe_to_resume
+    retry = BackgroundTasks()
+    with pytest.raises(HTTPException) as rejected:
+        await tts_api.resume_job(retry, JOB)
+    assert rejected.value.status_code == 409
+    assert not retry.tasks and not fixture.calls
+
+    checkpoint.mark_reaped()
+    if prior_attempt == 2:
+        assert checkpoint.read_attempt() == receipt
+        with pytest.raises(HTTPException) as rejected:
+            await tts_api.resume_job(retry, JOB)
+        assert rejected.value.status_code == 409
+        assert not retry.tasks and not fixture.calls
+    else:
+        assert checkpoint.read_attempt() == {**receipt, 'reaped': True}
+        assert (await tts_api.resume_job(retry, JOB)).status == 'admitting'
+        await retry()
+        assert (await tts_api.get_status(JOB)).status == 'completed'
+        assert fixture.calls == fixture.texts[1:]
 
 
 @pytest.mark.asyncio
@@ -416,6 +604,7 @@ async def test_invalid_clip_is_not_reused(fixture, invalid):
             'wrong_voice': 'profile',
             'failed_transcript': 'verification',
         }[invalid]
+        assert field in receipt
         receipt[field] = 'invalid'
         first_receipt.write_text(json.dumps(receipt))
     fixture.behavior.clear()
@@ -721,7 +910,8 @@ async def test_queued_job_holds_after_worker_loses_redis(fixture, monkeypatch, p
 
     async def get(job, **kwargs):
         if redis_down:
-            return None
+            assert kwargs['strict']
+            raise JobStoreError('Injected Redis outage after admission')
         return await original_get(job, **kwargs)
 
     async def update(job, data, **kwargs):
@@ -751,6 +941,14 @@ async def test_queued_job_holds_after_worker_loses_redis(fixture, monkeypatch, p
     assert 'Worker state is unknown' in status.error
     assert status.verified_clips == 0
     assert status.safe_to_resume is False
+    if persist_outcome:
+        checkpoint = checkpoints.CheckpointRun(
+            fixture.output_dir, JOB, ARTICLE, SCRIPT, 'founder-reality'
+        )
+        receipt = checkpoint.read_attempt()
+        assert receipt['outcome']['_worker_state_unknown'] is True
+        await reap_orphaned_jobs(fixture.store)
+        assert checkpoint.read_attempt() == receipt
 
     tasks = BackgroundTasks()
     replay = await tts_api.generate(

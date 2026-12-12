@@ -71,6 +71,7 @@ from app.core.exceptions import InvalidArtifactError, JobStoreError
 from app.domains.job.checkpoints import (
     CheckpointConflict,
     CheckpointRun,
+    admission_matches,
     NarrationStopped,
     sha256_file,
 )
@@ -440,6 +441,8 @@ def _private_job_status(checkpoints: CheckpointRun, job: dict) -> dict:
                 or type(outcome.get('verified_clips')) is not int
             ):
                 raise CheckpointConflict('Invalid private attempt outcome')
+            if not admission_matches(receipt, job):
+                return {**job, **_WORKER_STATE_UNKNOWN}
             status = {**job, 'artifact': None, 'verification': None, **outcome}
             if status['safe_to_resume'] and checkpoints.worker_is_active():
                 status['safe_to_resume'] = False
@@ -525,8 +528,12 @@ async def _verify_private_completion(job_id: str, job: dict) -> dict:
                     raise ValueError('Private preview failed its checksum check')
 
             await asyncio.to_thread(verify)
-        except (OSError, ValueError) as exc:
-            return {**job, **_WORKER_STATE_UNKNOWN, 'error': str(exc)}
+        except (OSError, ValueError):
+            return {
+                **job,
+                **_WORKER_STATE_UNKNOWN,
+                'error': 'Private preview could not be verified.',
+            }
     return job
 
 
@@ -721,8 +728,11 @@ async def pause_job(
 @router.post(
     '/resume/{job_id}',
     response_model=StatusResponse,
-    summary='Resume a paused job',
-    description='Resume a previously paused TTS job. The job must be in `paused` state.',
+    summary='Resume a TTS job',
+    description=(
+        'Resume a paused job or request admission of an eligible private checkpoint retry. '
+        'Poll status to confirm whether the private attempt was admitted.'
+    ),
     responses={
         200: {'description': 'Job resumed successfully'},
         404: {'model': APIErrorResponse, 'description': 'No job found with the given ID'},
@@ -754,7 +764,9 @@ async def resume_job(
             previous = await asyncio.to_thread(
                 checkpoints.reconcile, job['_private_attempt'], require_authority=True
             )
-        except (CheckpointConflict, NarrationStopped, OSError) as exc:
+        except OSError as exc:
+            raise HTTPException(409, 'Private attempt could not be reconciled.') from exc
+        except (CheckpointConflict, NarrationStopped) as exc:
             raise HTTPException(409, str(exc)) from exc
         background_tasks.add_task(
             run_tts_job,
@@ -767,7 +779,7 @@ async def resume_job(
             retry_after=previous,
         )
         return StatusResponse(
-            job_id=job_id, **{**job, 'status': 'queued', 'error': None, 'safe_to_resume': False}
+            job_id=job_id, **{**job, 'status': 'admitting', 'error': None, 'safe_to_resume': False}
         )
     if job['status'] != 'paused':
         raise api_error(409, 'JOB_STATE_CONFLICT', 'Job must be paused to resume')

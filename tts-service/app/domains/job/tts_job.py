@@ -141,6 +141,7 @@ async def run_tts_job(
     preserve_source_wording: bool = False,
     *,
     checkpoints: CheckpointRun | None = None,
+    admitted_job: dict | None = None,
 ) -> None:
     """
     Execute the complete TTS pipeline with parallel processing and optimizations.
@@ -172,7 +173,7 @@ async def run_tts_job(
     engine = None
     job_store = get_job_store()
     executor = get_executor()
-    initial = await job_store.get(job_id, strict=True)
+    initial = admitted_job if checkpoints else await job_store.get(job_id, strict=True)
     if not initial or initial.get('status') in TERMINAL_STATES:
         return
     if bool(initial.get('article_sha256')) != bool(checkpoints):
@@ -189,35 +190,6 @@ async def run_tts_job(
         preserve_source_wording = initial.get('preserve_source_wording', preserve_source_wording)
 
     private_attempt = checkpoints.attempt if checkpoints else None
-    if checkpoints:
-        if checkpoints.request != {
-            'article': initial.get('article_sha256'),
-            'script': sha256_text(text),
-            'site': site_slug,
-        }:
-            raise CheckpointConflict('Worker job record differs from the claimed request')
-        if not await job_store.update(
-            job_id,
-            {
-                'status': 'queued',
-                'private_attempt': private_attempt,
-                'artifact': None,
-                'artifact_sha256': None,
-                'verification': {'mode': 'verified', 'status': 'pending'},
-                'error': None,
-                'safe_to_resume': False,
-                'verified_clips': 0,
-                'reused_clips': None,
-                'generated_clips': None,
-                'completed_at': None,
-                '_worker_state_unknown': False,
-                'local_path': None,
-            },
-            expected_status=initial['status'],
-            expected_created_at=created_at,
-            expected_fields={'private_attempt': initial.get('private_attempt')},
-        ):
-            raise CheckpointConflict('Worker job record changed during attempt admission')
 
     async def update_job(updates: dict, *, expected_status: str | None = None) -> bool:
         return await job_store.update(
@@ -1041,6 +1013,8 @@ async def run_tts_job(
             reason = str(exc)[:400]
             if isinstance(exc, JobStoreError):
                 reason = 'Worker state is unknown. Redis state could not be verified.'
+            if isinstance(exc, OSError):
+                reason = 'Private worker could not read or write narration files.'
             if exhausted and not isinstance(exc, NarrationStopped):
                 reason = f'Narration attempt limit reached: {reason}'
             status = 'stopped' if stopped else 'blocked'

@@ -170,7 +170,7 @@ class StatusResponse(BaseModel):
     job_id: str = Field(..., description='Unique job identifier.')
     status: str = Field(
         ...,
-        description='Current status: queued, processing, paused, completed, failed, or cancelled.',
+        description='Current status: admitting, queued, processing, paused, blocked, stopped, completed, failed, or cancelled.',
     )
     gcs_uri: Optional[str] = Field(
         default=None,

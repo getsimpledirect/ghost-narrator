@@ -673,7 +673,11 @@ async def reap_orphaned_jobs(job_store: JobStore) -> dict[str, int]:
                         job_data['text'],
                         job_data['site_slug'],
                     )
-                    await asyncio.to_thread(checkpoint.mark_reaped)
+                    receipt = await asyncio.to_thread(checkpoint.mark_reaped)
+                    outcome = receipt.get('outcome') if receipt else None
+                    if isinstance(outcome, dict) and '_admission' in outcome:
+                        # Keep the Redis fence that identifies a lost admission acknowledgment.
+                        continue
                     if await job_store.update(
                         job_id,
                         {

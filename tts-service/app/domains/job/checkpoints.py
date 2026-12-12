@@ -49,6 +49,26 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
 
+def admission_fence(job: dict) -> dict:
+    return {key: job.get(key) for key in ('created_at', 'status', 'private_attempt')}
+
+
+def admission_matches(receipt: dict | None, job: dict) -> bool:
+    """Match the row before admission or the queued write whose acknowledgment was lost."""
+    outcome = receipt.get('outcome') if receipt else None
+    if not isinstance(outcome, dict) or '_admission' not in outcome:
+        return True
+    previous = outcome['_admission']
+    current = admission_fence(job)
+    if not isinstance(previous, dict) or previous.keys() != current.keys():
+        return False
+    return current == previous or current == {
+        **previous,
+        'status': 'queued',
+        'private_attempt': receipt['attempt'],
+    }
+
+
 def _sync_directory(directory: Path) -> None:
     fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
     try:
@@ -177,6 +197,25 @@ class CheckpointRun:
         receipt = self._open_attempt()
         _write_json(self.attempt_file, {**receipt, 'outcome': outcome})
 
+    def record_admission_failure(self, previous: dict) -> None:
+        """Record a claimed attempt that stopped before synthesis could start."""
+        exhausted = self.attempt >= MAX_PRIVATE_ATTEMPTS
+        self.record_outcome(
+            {
+                'status': 'stopped' if exhausted else 'blocked',
+                'error': (
+                    'Narration attempt limit reached before synthesis.'
+                    if exhausted
+                    else 'Attempt was not admitted. Resume explicitly after verifying job state.'
+                ),
+                'safe_to_resume': not exhausted,
+                'verified_clips': 0,
+                'artifact_sha256': None,
+                'completed_at': time.time(),
+                '_admission': previous,
+            }
+        )
+
     def worker_is_active(self) -> bool:
         return self.directory in _worker_locks
 
@@ -203,7 +242,9 @@ class CheckpointRun:
             if _worker_locks.get(self.directory) is not lock:
                 lock.close()
 
-    def _check_retry(self, expected_attempt: int, *, require_authority: bool = False) -> int:
+    def _check_retry(
+        self, expected_attempt: int, *, require_authority: bool = False, job: dict | None = None
+    ) -> int:
         receipt = self.read_attempt()
         previous = receipt['attempt'] if receipt else 0
         if previous != expected_attempt:
@@ -216,6 +257,8 @@ class CheckpointRun:
                 or outcome.get('_worker_state_unknown')
             ):
                 raise CheckpointConflict('Previous attempt does not allow a retry')
+        if job is not None and not admission_matches(receipt, job):
+            raise CheckpointConflict('Job state no longer matches the failed admission')
         if previous >= MAX_PRIVATE_ATTEMPTS:
             raise NarrationStopped('Narration attempt limit reached')
         if require_authority and (
@@ -228,18 +271,22 @@ class CheckpointRun:
         with self.worker_lock(create=False):
             return self._check_retry(expected_attempt, require_authority=require_authority)
 
-    def mark_reaped(self) -> None:
+    def mark_reaped(self) -> dict | None:
         with self.worker_lock(create=False):
             receipt = self.read_attempt()
             if receipt and 'outcome' not in receipt and receipt['attempt'] < MAX_PRIVATE_ATTEMPTS:
-                _write_json(self.attempt_file, {**receipt, 'reaped': True})
+                receipt = {**receipt, 'reaped': True}
+                _write_json(self.attempt_file, receipt)
+            return receipt
 
     @contextmanager
-    def claim(self, retry_after: int | None):
+    def claim(self, retry_after: int | None, *, job: dict | None = None):
         with self.worker_lock() as lock:
             _worker_locks[self.directory] = lock
             try:
-                previous = self._check_retry(retry_after or 0)
+                previous = self._check_retry(
+                    retry_after or 0, require_authority=retry_after is not None, job=job
+                )
                 self.attempt = previous + 1
                 _write_json(self.attempt_file, {'request': self.request, 'attempt': self.attempt})
                 if previous:
