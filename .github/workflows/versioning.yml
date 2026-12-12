@@ -1,9 +1,6 @@
-name: Release
+name: Version and tag
 
-on:
-  push:
-    branches:
-      - main
+on: workflow_dispatch
 
 permissions:
   contents: write
@@ -11,6 +8,7 @@ permissions:
 
 jobs:
   release:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     concurrency: release
 

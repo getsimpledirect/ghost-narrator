@@ -65,7 +65,9 @@ RUN mkdir -p /app/voices /app/output
 # Create non-root user and set ownership
 RUN groupadd --gid 1000 appuser && \
     useradd --uid 1000 --gid appuser --shell /bin/bash --create-home appuser && \
-    chown -R appuser:appuser /app
+    mkdir -p /home/appuser/.cache && \
+    chown -R appuser:appuser /app /home/appuser/.cache && \
+    chmod 700 /app/voices /app/output /home/appuser/.cache
 
 USER appuser
 

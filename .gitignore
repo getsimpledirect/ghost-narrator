@@ -6,6 +6,7 @@
 .env
 .env.*
 !.env.example
+!.env.standalone.example
 *.env.local
 secrets/
 *.json.key
@@ -86,6 +87,7 @@ desktop.ini
 docs/superpowers/
 CLAUDE.md
 AGENTS.md
+!/AGENTS.md
 AGENT.md
 .claude/
 .code-review-graph/

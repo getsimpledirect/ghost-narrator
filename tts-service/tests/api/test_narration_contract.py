@@ -37,7 +37,7 @@ import soundfile as sf
 
 from app import config, main
 from app.api import dependencies
-from app.api.routes import tts
+from app.api.routes import tts, voices
 from app.core import tts_engine
 from app.domains import enhancement
 from app.domains.job import store, tts_job
@@ -105,6 +105,7 @@ async def narrator(tmp_path, monkeypatch):
     monkeypatch.setattr(tts_job, 'OUTPUT_DIR', output)
     monkeypatch.setattr(tts, 'OUTPUT_DIR', output)
     monkeypatch.setattr(tts, 'get_job_store', lambda: job_store)
+    monkeypatch.setattr(voices, 'get_job_store', lambda: job_store)
     monkeypatch.setattr(store, 'get_job_store', lambda: job_store)
     monkeypatch.setattr(tts, 'N8N_CALLBACK_URL', '')
     monkeypatch.setattr(tts_job, 'get_job_store', lambda: job_store)
@@ -174,6 +175,55 @@ async def status(client, job_id):
     response = await client.get(f'/tts/status/{job_id}')
     assert response.status_code == 200, response.text
     return response.json()
+
+
+async def test_one_job_voice_cleans_reference_and_preserves_named_collision(narrator):
+    client = narrator.http
+    job_id = 'a' * 32
+    route = f'/voices/temporary/{job_id}'
+    sample = {'file': ('synthetic.wav', wav_bytes(217), 'audio/wav')}
+    temporary = await client.post(route, files=sample)
+    assert temporary.status_code == 201
+    uploaded = temporary.json()
+    profile = uploaded['profile']
+    reference = uploaded['voice_reference_id']
+    named = await upload(client, profile, 143)
+    assert named.status_code == 201
+    assert reference != named.json()['voice_reference_id']
+    temporary_path = get_voice_registry().temporary_path(job_id, profile)
+    assert temporary_path.is_file()
+    assert (await client.post(route, files=sample)).status_code == 409
+
+    wrong = await submit(client, 'b' * 32, voice_profile=profile, temporary_voice=True)
+    assert wrong.status_code == 400
+    assert temporary_path.is_file()
+    correct = await submit(client, job_id, voice_profile=profile, temporary_voice=True)
+    assert correct.status_code == 202
+    job = await status(client, job_id)
+    assert job['status'] == 'completed' and job['voice_reference_id'] == reference
+    assert not temporary_path.exists()
+    assert get_voice_registry().identify(profile).reference_id == named.json()['voice_reference_id']
+    assert (
+        await submit(client, job_id, voice_profile=profile, temporary_voice=True)
+    ).status_code == 202
+    assert (await client.post(route, files=sample)).status_code == 409
+
+
+async def test_private_checkpoint_job_rejects_a_temporary_voice(narrator, monkeypatch):
+    monkeypatch.setattr(tts, 'PRIVATE_NARRATION_RESUME_ENABLED', True)
+    monkeypatch.setattr(tts, 'STORAGE_BACKEND', 'local')
+    job_id = 'd' * 32
+    response = await submit(
+        narrator.http,
+        job_id,
+        article_sha256='a' * 64,
+        preserve_source_wording=True,
+        voice_profile='default',
+        temporary_voice=True,
+    )
+    assert response.status_code == 422
+    assert response.json()['detail']['code'] == 'PRIVATE_NARRATION_REQUEST_INVALID'
+    assert await narrator.store.get(job_id) is None
 
 
 async def test_named_only_exact_verified_download_and_idempotency(narrator, monkeypatch):

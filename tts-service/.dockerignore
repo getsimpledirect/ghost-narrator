@@ -61,7 +61,7 @@ run-docker.sh
 output/
 *.mp3
 *.wav
-!voices/reference.wav
+voices/
 
 # Environment files
 .env

@@ -1,5 +1,5 @@
 # ═══════════════════════════════════════════════════════════════════════════════
-# Ghost Narrator - Audio Pipeline Services
+# Vinci Narrator - Optional Ghost and n8n Services
 # ═══════════════════════════════════════════════════════════════════════════════
 #
 # Services:
@@ -9,7 +9,7 @@
 #   - ollama: Bundled LLM for cpu_only / low_vram tiers  (profile: cpu)
 #   - vllm:   Bundled LLM for mid_vram / high_vram tiers (profile: gpu)
 #
-# LLM backend selection (set by install.sh, stored in .env):
+# LLM backend selection (set by ./install.sh --legacy, stored in .env):
 #   cpu_only / low_vram (no GPU or < 12 GB VRAM)  →  COMPOSE_PROFILES=cpu  LLM_BASE_URL=http://ollama:11434/v1
 #   mid_vram / high_vram (≥ 12 GB VRAM)           →  COMPOSE_PROFILES=gpu  LLM_BASE_URL=http://vllm:8000/v1
 #

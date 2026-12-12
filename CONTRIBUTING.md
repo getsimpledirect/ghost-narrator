@@ -1,6 +1,6 @@
-# Contributing to Ghost Narrator
+# Contributing to Vinci Narrator
 
-Thank you for your interest in contributing to Ghost Narrator!
+Thank you for your interest in contributing to Vinci Narrator!
 
 ## How to Contribute
 
@@ -44,35 +44,38 @@ Thank you for your interest in contributing to Ghost Narrator!
 - Python 3.12+ (for local testing)
 - Git
 
-### Local Development
+### Local development
+
+Follow the [standalone quick start](tts-service/QUICKSTART.md) for a compatible server. Use the [legacy setup guide](n8n/SETUP_GUIDE.md) for Ghost integration.
+
+### Running tests
+
+Run the installer and client tests from the repository root. They use fixtures and mocked HTTP. Install the Docker Compose plugin to include configuration parsing in the test run.
 
 ```bash
-# Clone the repository
-git clone https://github.com/getsimpledirect/ghost-narrator.git
-cd ghost-narrator
-
-# Copy environment template
-cp .env.example .env
-
-# Start services
-./install.sh
-# Start services
-docker compose up -d
+python -m pip install ./cli pytest
+python -m pytest -q tests
 ```
 
-### Running Tests
-
-```bash
-cd tts-service
-pip install -r requirements.txt
-pytest tests/ -v
-```
+The backend has a separate [service test suite](tts-service/README.md#running-tests).
 
 ## Code Style
 
 - **Python**: Follow PEP 8, use type hints
 - **Shell scripts**: Use `shellcheck` for linting
 - **Commit messages**: Conventional Commits format
+
+## Publishing a release
+
+Pull requests and ordinary pushes to `main` run validation. For a public release, the authorized release operator first confirms approval and passing CI for the current `main` commit. Then run **Version and tag** in GitHub Actions with `main` selected, or dispatch it with the GitHub CLI.
+
+```bash
+gh workflow run versioning.yml --ref main
+```
+
+The versioning workflow uses the existing `RELEASE_TOKEN` secret to fetch full history and run Python Semantic Release. It updates the version and changelog and pushes the version tag when a release is warranted. The existing [tag workflow](.github/workflows/release.yml) runs on `v*` tag pushes and publishes the GitHub release with its generated title and notes. Check both runs and verify the resulting tag and release.
+
+If checkout fails, have the release owner verify the publishing credential and its repository access. Tag pushes made with the workflow's built-in `GITHUB_TOKEN` do not start the tag workflow. Before retrying a failed release, check whether it already created a version commit, tag or GitHub release.
 
 ## License
 

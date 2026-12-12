@@ -1,7 +1,7 @@
 # docker-compose.gpu.yml — GPU device overrides
 # Usage: docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
 #
-# Automatically selected by install.sh when an NVIDIA GPU is detected.
+# Automatically selected by ./install.sh --legacy when an NVIDIA GPU is detected.
 # Sets COMPOSE_FILE=docker-compose.yml:docker-compose.gpu.yml in .env.
 services:
   hardware-probe:

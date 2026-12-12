@@ -411,12 +411,16 @@ async def run_tts_job(
                 operation = 'Selected reference is missing or has changed. Submit a new job after checking the voice profile.'
                 if checkpoints:
                     checkpoints.remaining()
+                voice_options = (
+                    {'temporary_job_id': job_id} if initial.get('temporary_voice') else {}
+                )
                 voice = await loop.run_in_executor(
                     executor,
                     lambda: get_voice_registry().identify(
                         initial.get('voice_profile', 'default'),
                         snapshot=job_dir / 'reference.wav',
                         validate=not initial.get('voice_reference_id'),
+                        **voice_options,
                     ),
                 )
                 expected_reference = initial.get('voice_reference_id')

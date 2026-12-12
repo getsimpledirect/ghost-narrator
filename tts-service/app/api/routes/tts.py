@@ -77,7 +77,10 @@ from app.domains.job.checkpoints import (
 from app.domains.job.runner import run_tts_job
 from app.domains.job.state import TERMINAL_STATES
 from app.domains.job.store import get_job_store, remove_local_download
-from app.domains.voices.registry import InvalidReferenceError, get_voice_registry
+from app.domains.voices.registry import (
+    InvalidReferenceError,
+    get_voice_registry,
+)
 from app.models.schemas import (
     APIErrorResponse,
     GenerateRequest,
@@ -266,6 +269,11 @@ async def generate(
         raise api_error(400, 'TEXT_TOO_LONG', f'Text exceeds {MAX_TEXT_LENGTH} characters')
 
     job_id = _sanitize_job_id(request.job_id)
+    voice_options = {}
+    if request.temporary_voice:
+        if request.job_id != job_id:
+            raise api_error(400, 'VOICE_PROFILE_INVALID', 'Use the original temporary voice job ID')
+        voice_options['temporary_job_id'] = job_id
     site_slug = request.site_slug or 'site'
     private = request.article_sha256 is not None
     if private:
@@ -280,12 +288,13 @@ async def generate(
             or request.preserve_source_wording is not True
             or request.storage_path
             or request.voice_profile != 'default'
+            or request.temporary_voice
             or request.verification_mode == 'unverified'
         ):
             raise api_error(
                 422,
                 'PRIVATE_NARRATION_REQUEST_INVALID',
-                'Provide a job ID and verified exact text with the default voice and no storage path',
+                'Provide a job ID and verified exact text with the installed default voice and no storage path',
             )
     legacy_narration = bool(N8N_CALLBACK_URL) or job_id.startswith(
         (f'{site_slug.lower()}-pid-', f'backfill-{site_slug.lower()}-pid-')
@@ -309,7 +318,9 @@ async def generate(
         preserve_source_wording,
         mode,
     ]
-    if private:
+    if request.temporary_voice:
+        fingerprint_payload.append('temporary_voice')
+    elif private:
         fingerprint_payload.append(request.article_sha256)
     initial_data = {
         'status': 'queued',
@@ -326,7 +337,9 @@ async def generate(
         'verification': {'mode': mode, 'status': 'pending'},
         'progress': {'phase': 'queued'},
     }
-    if private:
+    if request.temporary_voice:
+        initial_data['temporary_voice'] = True
+    elif private:
         initial_data.update(
             status='admitting',
             article_sha256=request.article_sha256,
@@ -346,7 +359,9 @@ async def generate(
 
     registry = get_voice_registry()
     try:
-        voice = await run_in_threadpool(registry.identify, request.voice_profile, validate=True)
+        voice = await run_in_threadpool(
+            registry.identify, request.voice_profile, validate=True, **voice_options
+        )
     except FileNotFoundError as exc:
         status = 503 if request.voice_profile == 'default' else 404
         raise api_error(

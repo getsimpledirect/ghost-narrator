@@ -1,0 +1,116 @@
+name: vinci-narrator
+
+x-nvidia-device: &nvidia-device
+  driver: nvidia
+  device_ids: ["${NARRATOR_GPU_DEVICE:-0}"]
+  capabilities: [gpu]
+
+services:
+  hardware-probe:
+    image: nvidia/cuda:12.4.0-base-ubuntu22.04
+    environment:
+      HARDWARE_TIER: "${NARRATOR_TIER:-}"
+    entrypoint: ["/bin/sh", "-ec", "nvidia-smi -L >/dev/null; exec /bin/sh /scripts/hardware-probe.sh"]
+    volumes:
+      - ./scripts/init/hardware-probe.sh:/scripts/hardware-probe.sh:ro
+      - tier_data:/shared
+    network_mode: none
+    deploy:
+      resources:
+        reservations:
+          devices: [*nvidia-device]
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    environment:
+      REDISCLI_AUTH: "${NARRATOR_REDIS_PASSWORD:?Run ./install.sh --configure-only}"
+    command:
+      - /bin/sh
+      - -ec
+      - 'exec docker-entrypoint.sh redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction --requirepass "$$REDISCLI_AUTH"'
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", '[ "$$(redis-cli ping)" = PONG ]']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    mem_limit: 768m
+    networks: [private_state]
+
+  tts-service:
+    build:
+      context: ./tts-service
+    image: "${NARRATOR_IMAGE:-vinci-narrator-tts:local}"
+    restart: unless-stopped
+    stop_grace_period: 60s
+    mem_limit: "${NARRATOR_MEMORY_LIMIT:-12g}"
+    command:
+      - /bin/sh
+      - -ec
+      - >-
+        set -a; . /shared/tier.env; set +a; umask 077;
+        exec uvicorn app.main:app --host 0.0.0.0 --port 8020 --workers 1
+        --no-proxy-headers --no-access-log --timeout-graceful-shutdown 50
+    ports:
+      - "127.0.0.1:${NARRATOR_PORT:-8020}:8020"
+    environment:
+      HF_HOME: /home/appuser/.cache/huggingface
+      PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+      STORAGE_BACKEND: local
+      N8N_CALLBACK_URL: ""
+      # Exact-text requests skip the rewriting client. A loopback address
+      # disables outbound rewriting on older backend revisions.
+      LLM_BASE_URL: http://127.0.0.1:1/v1
+      TTS_API_KEY: "${NARRATOR_TTS_API_KEY:?Run ./install.sh --configure-only}"
+      REDIS_URL: "redis://:${NARRATOR_REDIS_PASSWORD:?Run ./install.sh --configure-only}@redis:6379/0"
+      REDIS_JOB_TTL: "${NARRATOR_JOB_TTL_SECONDS:-86400}"
+      MAX_JOB_DURATION_SECONDS: "${NARRATOR_MAX_JOB_SECONDS:-28800}"
+      TTS_LANGUAGE: "${NARRATOR_LANGUAGE:-auto}"
+      DRY_RUN_GATE: "false"
+      MAX_WORKERS: "1"
+    volumes:
+      - private_voices:/app/voices
+      - tts_output:/app/output
+      - model_cache:/home/appuser/.cache
+      - tier_data:/shared:ro
+    networks: [default, private_state]
+    depends_on:
+      hardware-probe:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      # On main, /health/ready also requires a default WAV. Read the model
+      # readiness signal directly so an empty voice store can be initialized.
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import json, sys, urllib.request;
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}));
+          health = json.load(opener.open('http://127.0.0.1:8020/health', timeout=4));
+          import os, redis;
+          online = redis.Redis.from_url(os.environ['REDIS_URL'], socket_connect_timeout=2, socket_timeout=2).ping();
+          sys.exit(0 if health.get('model_loaded') is True and health.get('job_store') == 'redis' and online else 1)
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 25m
+    deploy:
+      resources:
+        reservations:
+          devices: [*nvidia-device]
+
+volumes:
+  redis_data:
+  tier_data:
+  private_voices:
+  tts_output:
+  model_cache:
+
+networks:
+  private_state:
+    internal: true

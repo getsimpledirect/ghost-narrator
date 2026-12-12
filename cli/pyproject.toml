@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vinci-narrator"
+version = "0.1.0"
+description = "Command-line client for the Vinci Narrator speech service"
+requires-python = ">=3.10"
+readme = "README.md"
+license = "MIT"
+dependencies = ["httpx>=0.28,<0.29"]
+
+[project.urls]
+Repository = "https://github.com/getsimpledirect/ghost-narrator"
+
+[project.scripts]
+vinci-narrator = "vinci_narrator.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["vinci_narrator"]
