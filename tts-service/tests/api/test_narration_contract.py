@@ -209,6 +209,23 @@ async def test_one_job_voice_cleans_reference_and_preserves_named_collision(narr
     assert (await client.post(route, files=sample)).status_code == 409
 
 
+async def test_private_checkpoint_job_rejects_a_temporary_voice(narrator, monkeypatch):
+    monkeypatch.setattr(tts, 'PRIVATE_NARRATION_RESUME_ENABLED', True)
+    monkeypatch.setattr(tts, 'STORAGE_BACKEND', 'local')
+    job_id = 'd' * 32
+    response = await submit(
+        narrator.http,
+        job_id,
+        article_sha256='a' * 64,
+        preserve_source_wording=True,
+        voice_profile='default',
+        temporary_voice=True,
+    )
+    assert response.status_code == 422
+    assert response.json()['detail']['code'] == 'PRIVATE_NARRATION_REQUEST_INVALID'
+    assert await narrator.store.get(job_id) is None
+
+
 async def test_named_only_exact_verified_download_and_idempotency(narrator, monkeypatch):
     client = narrator.http
     assert (await client.get('/health/ready')).json() == {'ready': True, 'voice_available': False}

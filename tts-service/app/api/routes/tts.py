@@ -61,10 +61,20 @@ from app.config import (
     MAX_TEXT_LENGTH,
     N8N_CALLBACK_URL,
     OUTPUT_DIR,
+    PRIVATE_NARRATION_DIR,
+    PRIVATE_NARRATION_RESUME_ENABLED,
     RESERVED_OUTPUT_DIRS,
+    STORAGE_BACKEND,
     VALID_JOB_ID_PATTERN,
 )
 from app.core.exceptions import InvalidArtifactError, JobStoreError
+from app.domains.job.checkpoints import (
+    CheckpointConflict,
+    CheckpointRun,
+    admission_matches,
+    NarrationStopped,
+    sha256_file,
+)
 from app.domains.job.runner import run_tts_job
 from app.domains.job.state import TERMINAL_STATES
 from app.domains.job.store import get_job_store, remove_local_download
@@ -149,16 +159,30 @@ async def _run_submission(job_id: str, submission: dict[str, Any]) -> None:
             submission['gcs_object_path'],
             submission['site_slug'],
             submission['preserve_source_wording'],
+            **(
+                {'article_sha256': submission['article_sha256']}
+                if submission.get('article_sha256')
+                else {}
+            ),
         )
     finally:
         _running_submissions.discard(key)
 
 
-def _existing_submission(
+async def _existing_submission(
     tasks: BackgroundTasks, job_id: str, existing: dict[str, Any], initial: dict[str, Any]
 ) -> GenerateResponse:
     fingerprint = existing.get('request_sha256')
-    if fingerprint is None:
+    article_digest = initial.get('article_sha256')
+    if existing.get('article_sha256') != article_digest:
+        matches = False
+    elif fingerprint is None and article_digest:
+        matches = (
+            existing.get('text') == initial['text']
+            and existing.get('site_slug', 'site') == initial['site_slug']
+            and existing.get('preserve_source_wording') is True
+        )
+    elif fingerprint is None:
         # Older records may still hold their original durable request.
         matches = (
             existing.get('text') == initial['text']
@@ -176,7 +200,10 @@ def _existing_submission(
         raise api_error(
             409, 'JOB_ID_CONFLICT', 'Job ID already belongs to a different or unknown request'
         )
-    if existing['status'] == 'queued' and existing.get('voice_reference_id'):
+    if article_digest:
+        existing = await _project_private_job(job_id, existing)
+        existing = await _verify_private_completion(job_id, existing)
+    elif existing['status'] == 'queued' and existing.get('voice_reference_id'):
         # A prior Redis SET may have succeeded while its reply or the HTTP
         # response was lost. A queued replay can start the durable work.
         tasks.add_task(_run_submission, job_id, existing)
@@ -249,6 +276,27 @@ async def generate(
             raise api_error(400, 'VOICE_PROFILE_INVALID', 'Use the original temporary voice job ID')
         voice_options['temporary_job_id'] = job_id
     site_slug = request.site_slug or 'site'
+    private = request.article_sha256 is not None
+    if private:
+        if not PRIVATE_NARRATION_RESUME_ENABLED or STORAGE_BACKEND != 'local':
+            raise api_error(
+                409,
+                'PRIVATE_NARRATION_DISABLED',
+                'Resumable narration requires a private local worker',
+            )
+        if (
+            not request.job_id
+            or request.preserve_source_wording is not True
+            or request.storage_path
+            or request.voice_profile != 'default'
+            or request.temporary_voice
+            or request.verification_mode == 'unverified'
+        ):
+            raise api_error(
+                422,
+                'PRIVATE_NARRATION_REQUEST_INVALID',
+                'Provide a job ID and verified exact text with the installed default voice and no storage path',
+            )
     legacy_narration = bool(N8N_CALLBACK_URL) or job_id.startswith(
         (f'{site_slug.lower()}-pid-', f'backfill-{site_slug.lower()}-pid-')
     )
@@ -273,6 +321,8 @@ async def generate(
     ]
     if request.temporary_voice:
         fingerprint_payload.append('temporary_voice')
+    elif private:
+        fingerprint_payload.append(request.article_sha256)
     initial_data = {
         'status': 'queued',
         'created_at': time.time(),
@@ -290,9 +340,23 @@ async def generate(
     }
     if request.temporary_voice:
         initial_data['temporary_voice'] = True
+    elif private:
+        initial_data.update(
+            status='admitting',
+            article_sha256=request.article_sha256,
+            script_sha256=input_sha256,
+            verified_clips=0,
+            safe_to_resume=False,
+        )
     job_store = get_job_store()
     if existing := await _read_job(job_store, job_id):
-        return _existing_submission(background_tasks, job_id, existing, initial_data)
+        return await _existing_submission(background_tasks, job_id, existing, initial_data)
+    if _has_private_receipt(job_id):
+        raise api_error(
+            409,
+            'JOB_ID_CONFLICT',
+            'Worker checkpoints exist without the job record; reconcile locally',
+        )
 
     registry = get_voice_registry()
     try:
@@ -317,7 +381,10 @@ async def generate(
         voice_reference_id=voice.reference_id, reference_transcript=voice.transcript
     )
     try:
-        created = await job_store.create_if_not_exists(job_id, initial_data)
+        if PRIVATE_NARRATION_RESUME_ENABLED:
+            created = await job_store.create_if_not_exists(job_id, initial_data, durable=True)
+        else:
+            created = await job_store.create_if_not_exists(job_id, initial_data)
     except JobStoreError as exc:
         raise api_error(
             503,
@@ -326,7 +393,7 @@ async def generate(
         ) from exc
     if not created:
         if existing := await _read_job(job_store, job_id):
-            return _existing_submission(background_tasks, job_id, existing, initial_data)
+            return await _existing_submission(background_tasks, job_id, existing, initial_data)
         raise api_error(
             503,
             'JOB_STORE_UNAVAILABLE',
@@ -347,6 +414,127 @@ async def generate(
     logger.info(f'TTS job queued: {job_id}')
 
     return GenerateResponse(job_id=job_id, status='queued')
+
+
+_WORKER_STATE_UNKNOWN = {
+    'status': 'blocked',
+    'error': 'Worker state is unknown. Reconcile the previous attempt before retrying.',
+    'safe_to_resume': False,
+    'artifact_sha256': None,
+    'artifact': None,
+    'verification': None,
+    '_worker_state_unknown': True,
+}
+
+
+def _private_job_status(checkpoints: CheckpointRun, job: dict) -> dict:
+    """Project the bound worker outcome over a possibly stale Redis record."""
+    try:
+        receipt = checkpoints.read_attempt()
+        job = {**job, '_private_attempt': receipt['attempt'] if receipt else 0}
+        if receipt is not None and 'outcome' in receipt:
+            outcome = receipt['outcome']
+            if (
+                not isinstance(outcome, dict)
+                or outcome.get('status') not in ('blocked', 'stopped', 'completed')
+                or type(outcome.get('safe_to_resume')) is not bool
+                or type(outcome.get('verified_clips')) is not int
+            ):
+                raise CheckpointConflict('Invalid private attempt outcome')
+            if not admission_matches(receipt, job):
+                return {**job, **_WORKER_STATE_UNKNOWN}
+            status = {**job, 'artifact': None, 'verification': None, **outcome}
+            if status['safe_to_resume'] and checkpoints.worker_is_active():
+                status['safe_to_resume'] = False
+            return status
+        if receipt and receipt.get('reaped') is True:
+            return {
+                **job,
+                **_WORKER_STATE_UNKNOWN,
+                'error': 'Worker interrupted. Resume explicitly to retry the reconciled attempt.',
+                '_worker_state_unknown': False,
+            }
+        if job['status'] in ('admitting', 'blocked', 'stopped', 'completed'):
+            return {**job, **_WORKER_STATE_UNKNOWN}
+        if job['status'] in ('queued', 'processing', 'paused'):
+            deadline = receipt.get('deadline_at') if receipt else None
+            deadline_unknown = deadline is None and job['status'] != 'queued'
+            deadline_expired = deadline is not None and (
+                not isinstance(deadline, (int, float)) or time.time() >= deadline
+            )
+            if (
+                not receipt
+                or job.get('private_attempt') != receipt['attempt']
+                or deadline_unknown
+                or deadline_expired
+                or not checkpoints.worker_is_active()
+            ):
+                return {**job, **_WORKER_STATE_UNKNOWN}
+        return job
+    except (CheckpointConflict, OSError):
+        return {**job, **_WORKER_STATE_UNKNOWN}
+
+
+def _has_private_receipt(job_id: str) -> bool:
+    return CheckpointRun(OUTPUT_DIR, job_id, '', '', '').attempt_file.exists()
+
+
+async def _project_private_job(job_id: str, job: dict[str, Any]) -> dict[str, Any]:
+    if not job.get('article_sha256'):
+        return job
+    if not job.get('text') or not job.get('site_slug'):
+        return {**job, **_WORKER_STATE_UNKNOWN}
+    checkpoints = CheckpointRun(
+        OUTPUT_DIR, job_id, job['article_sha256'], job['text'], job['site_slug']
+    )
+    return await asyncio.to_thread(_private_job_status, checkpoints, job)
+
+
+async def _read_current_job(job_id: str) -> dict[str, Any] | None:
+    try:
+        job = await _read_job(get_job_store(), job_id)
+    except HTTPException as exc:
+        if exc.status_code != 503 or not _has_private_receipt(job_id):
+            raise
+        return _WORKER_STATE_UNKNOWN.copy()
+    if job:
+        return await _project_private_job(job_id, job)
+    if _has_private_receipt(job_id):
+        return _WORKER_STATE_UNKNOWN.copy()
+    return job
+
+
+def _private_preview_file(job_id: str, job: dict) -> Path:
+    checkpoints = CheckpointRun(
+        OUTPUT_DIR, job_id, job['article_sha256'], job['text'], job['site_slug']
+    )
+    preview = checkpoints.directory / 'preview.mp3'
+    if not job.get('local_path') or Path(job['local_path']) != preview or not preview.is_file():
+        raise FileNotFoundError('Private preview is missing')
+    if (
+        preview.resolve()
+        != OUTPUT_DIR.resolve() / PRIVATE_NARRATION_DIR / checkpoints.directory.name / 'preview.mp3'
+    ):
+        raise ValueError('Private preview path does not match its job')
+    return preview
+
+
+async def _verify_private_completion(job_id: str, job: dict) -> dict:
+    if job.get('article_sha256') and job['status'] == 'completed':
+        try:
+
+            def verify() -> None:
+                if sha256_file(_private_preview_file(job_id, job)) != job.get('artifact_sha256'):
+                    raise ValueError('Private preview failed its checksum check')
+
+            await asyncio.to_thread(verify)
+        except (OSError, ValueError):
+            return {
+                **job,
+                **_WORKER_STATE_UNKNOWN,
+                'error': 'Private preview could not be verified.',
+            }
+    return job
 
 
 @router.get(
@@ -373,12 +561,12 @@ async def get_status(
     job_id: str = FastApiPath(..., pattern=r'^[a-zA-Z0-9_-]{1,200}$'),
 ) -> StatusResponse:
     """Get the status of a TTS job."""
-    job_store = get_job_store()
-    job_data = await _read_job(job_store, job_id)
+    job_data = await _read_current_job(job_id)
 
     if not job_data:
         raise api_error(404, 'JOB_NOT_FOUND', 'Job not found')
 
+    job_data = await _verify_private_completion(job_id, job_data)
     return StatusResponse(job_id=job_id, **job_data)
 
 
@@ -404,14 +592,26 @@ async def download(
     job_id: str = FastApiPath(..., pattern=r'^[a-zA-Z0-9_-]+$', max_length=200),
 ) -> FileResponse:
     """Download the generated MP3 audio file."""
-    job_store = get_job_store()
-    job = await _read_job(job_store, job_id)
+    job = await _read_current_job(job_id)
     if not job:
         raise api_error(404, 'JOB_NOT_FOUND', 'Job not found')
     if job['status'] != 'completed':
         raise api_error(
             409, 'JOB_NOT_COMPLETED', 'Only completed jobs have a downloadable artifact'
         )
+
+    if job.get('article_sha256'):
+        try:
+            file_path = _private_preview_file(job_id, job)
+            checksum = job.get('artifact_sha256')
+            if not checksum:
+                raise ValueError('Private preview checksum is missing')
+            artifact = {**(job.get('artifact') or {}), 'sha256': checksum}
+            return await run_in_threadpool(_verified_download, file_path, job_id, artifact)
+        except OSError as exc:
+            raise api_error(410, 'ARTIFACT_UNAVAILABLE', 'Private preview is unavailable') from exc
+        except (ValueError, InvalidArtifactError) as exc:
+            raise api_error(409, 'ARTIFACT_INTEGRITY_FAILED', str(exc)) from exc
 
     local_path = job.get('local_path')
     artifact = job.get('artifact')
@@ -463,7 +663,10 @@ def _verified_download(
             raise ValueError('Artifact integrity check failed')
         if artifact:
             checksum = hashlib.file_digest(audio, 'sha256').hexdigest()
-            if info.st_size != artifact['size_bytes'] or checksum != artifact['sha256']:
+            if (
+                info.st_size != artifact.get('size_bytes', info.st_size)
+                or checksum != artifact['sha256']
+            ):
                 raise ValueError('Artifact integrity check failed')
         else:
             from app.domains.synthesis.quality import inspect_mp3
@@ -501,7 +704,7 @@ async def pause_job(
 ) -> StatusResponse:
     """Pause a TTS job."""
     job_store = get_job_store()
-    job = await _read_job(job_store, job_id)
+    job = await _read_current_job(job_id)
     if not job:
         raise api_error(404, 'JOB_NOT_FOUND', 'Job not found')
     status = job['status']
@@ -510,15 +713,26 @@ async def pause_job(
     if status not in ('queued', 'processing'):
         raise api_error(409, 'JOB_STATE_CONFLICT', 'Only queued or processing jobs can be paused')
 
-    await _transition_job(job_store, job_id, job, {'status': 'paused', 'paused_from': status})
+    await _transition_job(
+        job_store,
+        job_id,
+        job,
+        {'status': 'paused', 'paused_from': status},
+        expected_fields={'private_attempt': job['private_attempt']}
+        if job.get('article_sha256')
+        else None,
+    )
     return StatusResponse(job_id=job_id, **{**job, 'status': 'paused'})
 
 
 @router.post(
     '/resume/{job_id}',
     response_model=StatusResponse,
-    summary='Resume a paused job',
-    description='Resume a previously paused TTS job. The job must be in `paused` state.',
+    summary='Resume a TTS job',
+    description=(
+        'Resume a paused job or request admission of an eligible private checkpoint retry. '
+        'Poll status to confirm whether the private attempt was admitted.'
+    ),
     responses={
         200: {'description': 'Job resumed successfully'},
         404: {'model': APIErrorResponse, 'description': 'No job found with the given ID'},
@@ -526,17 +740,59 @@ async def pause_job(
     },
 )
 async def resume_job(
+    background_tasks: BackgroundTasks,
     job_id: str = FastApiPath(..., pattern=r'^[a-zA-Z0-9_-]+$', max_length=200),
 ) -> StatusResponse:
     """Resume a TTS job."""
     job_store = get_job_store()
-    job = await _read_job(job_store, job_id)
+    job = await _read_current_job(job_id)
     if not job:
         raise api_error(404, 'JOB_NOT_FOUND', 'Job not found')
+    if job.get('_worker_state_unknown'):
+        raise HTTPException(409, job['error'])
+    if job.get('article_sha256') and job['status'] in ('blocked', 'stopped'):
+        if not PRIVATE_NARRATION_RESUME_ENABLED or STORAGE_BACKEND != 'local':
+            raise api_error(
+                409,
+                'PRIVATE_NARRATION_DISABLED',
+                'Resumable narration requires a private local worker',
+            )
+        checkpoints = CheckpointRun(
+            OUTPUT_DIR, job_id, job['article_sha256'], job['text'], job['site_slug']
+        )
+        try:
+            previous = await asyncio.to_thread(
+                checkpoints.reconcile, job['_private_attempt'], require_authority=True
+            )
+        except OSError as exc:
+            raise HTTPException(409, 'Private attempt could not be reconciled.') from exc
+        except (CheckpointConflict, NarrationStopped) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        background_tasks.add_task(
+            run_tts_job,
+            job_id,
+            job['text'],
+            job['gcs_object_path'],
+            job['site_slug'],
+            True,
+            article_sha256=job['article_sha256'],
+            retry_after=previous,
+        )
+        return StatusResponse(
+            job_id=job_id, **{**job, 'status': 'admitting', 'error': None, 'safe_to_resume': False}
+        )
     if job['status'] != 'paused':
         raise api_error(409, 'JOB_STATE_CONFLICT', 'Job must be paused to resume')
     resumed_status = job.get('paused_from', 'processing')
-    await _transition_job(job_store, job_id, job, {'status': resumed_status})
+    await _transition_job(
+        job_store,
+        job_id,
+        job,
+        {'status': resumed_status},
+        expected_fields={'private_attempt': job['private_attempt']}
+        if job.get('article_sha256')
+        else None,
+    )
     return StatusResponse(job_id=job_id, **{**job, 'status': resumed_status})
 
 
@@ -590,6 +846,10 @@ async def delete_job(
     job = await _read_job(job_store, job_id)
     if not job:
         raise api_error(404, 'JOB_NOT_FOUND', 'Job not found')
+    if job.get('article_sha256'):
+        raise api_error(
+            409, 'JOB_STATE_CONFLICT', 'Private narration requires operator reconciliation'
+        )
 
     status = job['status']
     if status == 'cancelled':
